@@ -82,6 +82,8 @@ export {
 export { getLinuxFileLockIdentity, parseLinuxExclusiveFileLocks } from './utils.js';
 
 export { getGlobalImageAssetsDir, isImageAttachmentDescriptor, normalizeAttachmentDescriptors, parseFilesInputTag } from './image-attachments.js';
+// Providers names a new CloudCLI session from its first message, and recognises that name later.
+export { buildCloudCliSessionName } from './utils.js';
 export type { ChatAttachmentDescriptor } from './image-attachments.js';
 
 export type { SessionPinRecord, ClearedContextSegment, SessionForkAncestor, McpTransport, CustomProviderModelEffort, CustomProviderModelInput, ProviderSkillCreateFile, ProviderSkillCreateInput } from './types.js';
