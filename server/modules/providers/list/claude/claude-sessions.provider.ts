@@ -1321,6 +1321,28 @@ export class ClaudeSessionsProvider implements IProviderSessions {
       }
     }
 
+    // Newer Claude Code versions record a local command's output (/usage,
+    // /context) as a `system` row rather than a "user" one. The live stream
+    // sends the same text as an assistant row with this uuid, so the id matches
+    // its first part and the reply does not show twice.
+    if (raw.type === 'system' && raw.subtype === 'local_command' && typeof raw.content === 'string') {
+      const stdout = extractTaggedContent(raw.content, 'local-command-stdout');
+      const stdoutText = stdout === null ? '' : stripAnsiSequences(stdout).trim();
+      if (!stdoutText) {
+        return [];
+      }
+      return [createNormalizedMessage({
+        id: `${baseId}_0`,
+        sessionId,
+        timestamp: ts,
+        provider: PROVIDER,
+        kind: 'text',
+        role: 'assistant',
+        content: stdoutText,
+        isLocalCommandStdout: true,
+      })];
+    }
+
     // A compaction is the most expensive thing a long session does without
     // being asked, and neither record that describes it survives the branches
     // below: `system` events normalize to nothing. Both become one ordinary
@@ -1621,6 +1643,9 @@ export class ClaudeSessionsProvider implements IProviderSessions {
       // no footer to show it in, and a locally-fabricated row (`<synthetic>`,
       // e.g. the usage-limit notice) gets no label rather than a guessed one.
       const answeredByModel = readAssistantModel(raw.message.model);
+      // The SDK answers a local command such as /usage with a synthetic
+      // assistant row and keeps the raw output beside it.
+      const localCommandFlag = typeof raw.local_command_source === 'string' ? { isLocalCommandStdout: true } : {};
 
       if (Array.isArray(raw.message.content)) {
         let partIndex = 0;
@@ -1637,6 +1662,7 @@ export class ClaudeSessionsProvider implements IProviderSessions {
               assistantReplyId: readOptionalString(raw.message.id),
               assistantBlockIndex: raw.message.content.length > 1 ? partIndex : undefined,
               model: answeredByModel,
+              ...localCommandFlag,
             }));
           } else if (part.type === 'tool_use') {
             messages.push(createNormalizedMessage({
