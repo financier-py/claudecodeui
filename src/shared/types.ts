@@ -19,8 +19,6 @@ export type ProviderModelOption = {
     values: {
       value: string;
       description?: string;
-      /** Native model ID used to select this level when the CLI lists separate variants. */
-      modelId?: string;
     }[];
   };
 };
@@ -570,6 +568,13 @@ export type NormalizedMessage = {
    */
   transcriptAnchorId?: string;
   /**
+   * On a finished assistant `text`: it is the whole of what the `stream_delta`
+   * frames before it showed, and takes the place of the streamed row.
+   */
+  replacesStreamedText?: boolean;
+  /** On a `stream_delta`: a message starts with this text, so streamed text still held from before is void. */
+  startsStreamedText?: boolean;
+  /**
    * Set only on the client-side optimistic echo of an edited message, naming
    * the anchor that echo replaces. Never sent by the backend.
    *
@@ -651,11 +656,6 @@ export type NormalizedMessage = {
   summary?: string;
   exitCode?: number;
   actualSessionId?: string;
-  /** Native reply and block ownership keep delayed finals from erasing another stream. */
-  assistantReplyId?: string;
-  assistantBlockIndex?: number;
-  /** Client stream rows retain this until their matching canonical final replaces them. */
-  isStreamPlaceholder?: boolean;
   parentToolUseId?: string;
   /** Timeline of a spawned subagent's work, attached by the backend to the tool call that spawned it. */
   subagentTools?: SubagentActivity[];
@@ -980,6 +980,12 @@ export type DiffLine = {
 export type DiffStats = {
   added: number;
   removed: number;
+};
+
+/** A quote in a sent message, as read off its rendered blockquote when it is clicked: the quoted text, and the session it was taken from when the quote names another one (null when it was said in the session it sits in). Passed up from the markdown renderer so the chat can scroll to the reply the text came from. */
+export type QuoteReference = {
+  quote: string;
+  sessionId: string | null;
 };
 
 // ---------------------------
@@ -1466,7 +1472,7 @@ export type ProviderAuthStatusMap = Record<LLMProvider, ProviderAuthStatus>;
 
 //----------------- PROVIDER CLI VERSION ------------
 
-/** One provider CLI's version state from `GET /api/providers/:provider/cli`: the installed version, the newest npm release (null when the CLI is not on npm or the registry did not answer), the command the update action runs, or why there is none ('bundled': it ships with CloudCLI; 'platform': the hosting platform manages it; 'manual': manage the external CLI outside CloudCLI), whether an update run is going on, and the most recent finished run since the server started. A page that sees `updateInProgress` polls until it turns false and then shows `lastUpdate` as that run's result. Loaded by useProviderCliVersion and rendered by the settings account view. */
+/** One provider CLI's version state from `GET /api/providers/:provider/cli`: the installed version, the newest npm release (null when the CLI is not on npm or the registry did not answer), the command the update action runs, or why there is none ('bundled': it ships with CloudCLI; 'platform': the hosting platform manages it), whether an update run is going on, and the most recent finished run since the server started. A page that sees `updateInProgress` polls until it turns false and then shows `lastUpdate` as that run's result. Loaded by useProviderCliVersion and rendered by the settings account view. */
 export type ProviderCliStatus = {
   provider: LLMProvider;
   installed: boolean;
@@ -1474,7 +1480,7 @@ export type ProviderCliStatus = {
   latestVersion: string | null;
   updateAvailable: boolean;
   updateCommand: string | null;
-  updateUnavailableReason: 'bundled' | 'platform' | 'manual' | null;
+  updateUnavailableReason: 'bundled' | 'platform' | null;
   updateInProgress: boolean;
   lastUpdate: ProviderCliUpdateResult | null;
 };

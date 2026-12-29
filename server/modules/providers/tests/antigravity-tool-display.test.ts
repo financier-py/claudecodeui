@@ -78,7 +78,7 @@ test('AGY history reads the full transcript, pairs results by step and keeps sys
     ];
     await writeFile(path.join(root, 'transcript_full.jsonl'), steps.map((step) => JSON.stringify(step)).join('\n'));
     await writeFile(path.join(root, 'transcript.jsonl'), '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"clipped"}');
-    const history = await new AntigravitySessionsProvider().fetchHistory('app', { jsonlPath: path.join(root, 'transcript.jsonl') });
+    const history = await new AntigravitySessionsProvider().fetchHistory('app', { transcriptPath: path.join(root, 'transcript.jsonl') });
     const rows = history.messages.map((message) => [message.kind, message.toolName ?? message.content ?? message.summary]);
     assert.deepEqual(rows, [
       ['text', 'Do it'], ['text', 'Running.'], ['tool_use', 'Bash'],

@@ -11,6 +11,7 @@ import type {
   ProviderSkillListOptions,
   ProviderAuthStatus,
   ProviderCurrentActiveModel,
+  ProviderModelOption,
   ProviderModelsDefinition,
   ProviderMcpServer,
   ProviderSkillCreateInput,
@@ -59,9 +60,9 @@ export interface IProviderRuntime {
   /**
    * Asks a side question on the provider runtime while a session is active.
    *
-   * Each adapter owns its context isolation, read-only execution and cleanup.
-   * A provider without this method is unsupported; the dispatcher never changes
-   * providers or silently answers with another model. This method never rejects: all outcomes
+   * A provider with this method uses its native fork capability; one without it
+   * falls back to the history path (the provider runtime service supplies the history
+   * and drives the Claude adapter instead). This method never rejects: all outcomes
    * are returned as SideQuestionOutcome (done or error), never thrown.
    */
   askSideQuestion?(
@@ -125,9 +126,12 @@ export interface IProviderFork {
     projectPath: string;
     upToAnchorId?: string;
     title?: string;
-    /** Optional cancellation for snapshots owned by transient side questions. */
-    signal?: AbortSignal;
-  }): Promise<{ providerSessionId: string; jsonlPath: string; /** Roll back owned artifacts if app persistence fails. */ dispose?: () => Promise<void> }>;
+  }): Promise<{
+    providerSessionId: string;
+    jsonlPath: string;
+    /** Deletes the fork's own files. Called when the app could not record the fork. */
+    dispose?: () => Promise<void>;
+  }>;
 }
 
 // ---------------------------
@@ -147,11 +151,25 @@ export interface IProviderModels {
 
   /**
    * Rebuilds a catalog that the adapter lists from outside the source tree,
-   * and returns it. Only adapters with such a catalog implement it: Claude and
-   * Codex while their CLI runs on Amazon Bedrock. The Providers service falls
-   * back to `getSupportedModels()` for the rest.
+   * and returns it. Claude, Codex, OpenCode and Antigravity implement it: they
+   * list the models their CLI reports, or for Claude and Codex Amazon Bedrock's
+   * while the CLI runs on it. The Providers service falls back to
+   * `getSupportedModels()` for the rest.
    */
   refreshSupportedModels?(): Promise<ProviderModelsDefinition>;
+
+  /**
+   * Reads the provider's own model restrictions and returns a filter that
+   * leaves out the models they do not allow.
+   *
+   * `getSupportedModels()` already has them left out. The Providers service
+   * applies the filter to the user's custom models, so one that names a
+   * restricted model is not offered either. A model the adapter cannot place
+   * must be kept. The filter itself is synchronous, so the service can read
+   * rows, filter them and write in one step that no other request interrupts.
+   * Only adapters whose CLI enforces such restrictions implement it: Claude.
+   */
+  readModelFilter?(): Promise<(options: ProviderModelOption[]) => ProviderModelOption[]>;
 
   /**
    * Reads the model the provider itself believes one session is running with.
@@ -182,10 +200,9 @@ export interface IProviderAuth {
    * Runs `--version` on the CLI this provider's chats use: the same check
    * `getStatus()` reports as `installed` and `installedVersion`, without the
    * credential lookup (which can take seconds). The providers module's CLI
-   * update service reads versions through it. Providers may probe asynchronously
-   * so slow CLI startup does not block the server event loop.
+   * update service reads versions through it.
    */
-  checkInstalled(): CliVersionProbe | Promise<CliVersionProbe>;
+  checkInstalled(): CliVersionProbe;
 }
 
 // ---------------------------
@@ -226,8 +243,6 @@ export interface IProviderSkills {
  * `ProviderMcpServer` records used by routes and frontend state.
  */
 export interface IProviderMcp {
-  /** Bulk operations skip adapters whose native configuration is read-only in CloudCLI. */
-  readonly supportsMutations?: boolean;
   listServers(options?: { workspacePath?: string }): Promise<Record<McpScope, ProviderMcpServer[]>>;
   listServersForScope(scope: McpScope, options?: { workspacePath?: string }): Promise<ProviderMcpServer[]>;
   upsertServer(input: UpsertProviderMcpServerInput): Promise<ProviderMcpServer>;

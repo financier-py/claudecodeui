@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 import { api } from '@/shared/api';
 import type { PendingPermissionRequest, PermissionMode,
@@ -10,8 +10,9 @@ import type { PendingPermissionRequest, PermissionMode,
   ProviderModelOption,
   ProviderModelsDefinition,
   SessionEstablishedContext } from '@/shared/types';
-import { DEFAULT_EFFORT_VALUE } from '@/shared/constants';
+import { DEFAULT_EFFORT_VALUE, PROVIDER_PERMISSION_PREFERENCE_KEYS } from '@/shared/constants';
 import { readSelectedProvider, writeSelectedProvider } from '@/shared/selectedProvider';
+import { readUserPreference, subscribeToUserPreferences } from '@/shared/userSettings';
 
 const FALLBACK_PROVIDER_EFFORT_VALUES: Partial<Record<LLMProvider, readonly string[]>> = {
   // Superset used only before the model catalog loads; `ultracode` belongs to the
@@ -21,7 +22,7 @@ const FALLBACK_PROVIDER_EFFORT_VALUES: Partial<Record<LLMProvider, readonly stri
   // Superset used only before the model catalog loads. Per-model metadata
   // narrows this once available; including the GPT-5.6 tiers here prevents a
   // valid Max/Ultra selection from being reset during catalog hydration.
-  codex: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  codex: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
   opencode: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
   antigravity: ['low', 'medium', 'high', 'xhigh', 'max'],
 };
@@ -30,26 +31,15 @@ const toProviderEffortOptions = (
   values: readonly string[],
 ): NonNullable<ProviderModelOption['effort']>['values'] => values.map((value) => ({ value }));
 
-/** Saved selections may still contain the native ID of a level in a reasoning family. */
-const findModelOption = (catalog: ProviderModelsDefinition, model: string): ProviderModelOption | null => (
-  catalog.OPTIONS.find((option) => option.value === model)
-  ?? catalog.OPTIONS.find((option) => option.effort?.values.some((level) => level.modelId === model))
-  ?? null
-);
-
-const storedVariantEffort = (option: ProviderModelOption | null, model: string): string | undefined => (
-  option?.value !== model ? option?.effort?.values.find((level) => level.modelId === model)?.value : undefined
-);
-
 const FALLBACK_DEFAULT_MODEL: Record<LLMProvider, string> = {
   claude: 'default',
   cursor: 'gpt-5.3-codex',
-  // The server catalog's DEFAULT. A new browser keeps this model for as long
-  // as the catalog lists it, so it must be one the bundled Codex CLI knows;
-  // any other model runs on the CLI's fallback metadata.
-  codex: 'gpt-5.6-sol',
+  // The DEFAULT of the server's fallback catalog. It only shows until the
+  // server's catalog arrives: a model that catalog does not list is replaced by
+  // the catalog's own DEFAULT, which follows the account signed in to Codex.
+  codex: 'gpt-6.3-astra',
   opencode: 'anthropic/claude-sonnet-4-5',
-  antigravity: 'gemini-3.8-flash',
+  antigravity: 'default',
 };
 
 const PROVIDERS: LLMProvider[] = ['claude', 'cursor', 'codex', 'opencode', 'antigravity'];
@@ -187,6 +177,24 @@ const getSessionSelectionKey = (provider: LLMProvider, sessionId: string): strin
   `${provider}:${sessionId}`
 );
 
+/**
+ * The permission mode a provider's Settings ask every chat to start in, or
+ * null when they ask for none.
+ *
+ * Only Codex's settings carry a mode. `default` is what they hold until the
+ * user chooses another one (saving any other setting writes it too), so it
+ * reads as no choice: the chat then starts as it always has, from the
+ * project's latest session or the last pick.
+ */
+const readSettingsPermissionMode = (targetProvider: LLMProvider): string | null => {
+  const settings = readUserPreference<unknown>(PROVIDER_PERMISSION_PREFERENCE_KEYS[targetProvider], null);
+  if (!settings || typeof settings !== 'object') {
+    return null;
+  }
+  const { permissionMode } = settings as { permissionMode?: unknown };
+  return typeof permissionMode === 'string' && permissionMode !== 'default' ? permissionMode : null;
+};
+
 export function useChatProviderState({
   selectedSession,
   selectedProject,
@@ -215,7 +223,7 @@ export function useChatProviderState({
   });
   const [providerEfforts, setProviderEfforts] = useState<Partial<Record<LLMProvider, string>>>(() => {
     return PROVIDERS.reduce<Partial<Record<LLMProvider, string>>>((acc, targetProvider) => {
-      acc[targetProvider] = localStorage.getItem(`${targetProvider}-effort`) || undefined;
+      acc[targetProvider] = localStorage.getItem(`${targetProvider}-effort`) || DEFAULT_EFFORT_VALUE;
       return acc;
     }, {});
   });
@@ -245,6 +253,12 @@ export function useChatProviderState({
   // `provider:field` pairs the user picked in this new chat, with the picked
   // value (null: cleared), which a project selection arriving afterwards keeps.
   const pickedProjectFieldsRef = useRef(new Map<string, string | null>());
+
+  // The permission mode picked in this new chat, per provider. Kept in this
+  // tab's memory on purpose: the per-provider localStorage key holds the same
+  // pick, but every tab of the app writes it, so reading it back can return a
+  // mode picked somewhere else.
+  const pickedPermissionModesRef = useRef(new Map<LLMProvider, PermissionMode>());
 
   /** Drops one project value once the user picks that field themselves. */
   const clearProjectSelectionField = useCallback((targetProvider: LLMProvider, field: ProjectSelectionField) => {
@@ -365,10 +379,10 @@ export function useChatProviderState({
     def: ProviderModelsDefinition,
   ): string => {
     const stored = localStorage.getItem(storageKey);
-    if (stored && findModelOption(def, stored)) {
+    if (stored && def.OPTIONS.some((o) => o.value === stored)) {
       return stored;
     }
-    if (current && findModelOption(def, current)) {
+    if (current && def.OPTIONS.some((o) => o.value === current)) {
       return current;
     }
     return def.DEFAULT;
@@ -383,7 +397,7 @@ export function useChatProviderState({
       return null;
     }
 
-    return findModelOption(definition, model);
+    return definition.OPTIONS.find((option) => option.value === model) ?? null;
   }, [providerModelCatalog]);
 
   const getEffortOptionsForModel = useCallback((
@@ -661,7 +675,7 @@ export function useChatProviderState({
   // never recorded on a new session. The effort belongs to that model, so it
   // goes when the model does (not listed, or replaced by the user's pick).
   const projectModel = activeProjectSelection?.model
-    && getModelOption(provider, activeProjectSelection.model)
+    && providerModelCatalog[provider]?.OPTIONS.some((option) => option.value === activeProjectSelection.model)
     ? activeProjectSelection.model
     : null;
   const projectEffort = projectModel ? activeProjectSelection?.effort ?? null : null;
@@ -669,6 +683,7 @@ export function useChatProviderState({
   // Picks belong to one new chat; a provider switch inside it keeps them.
   useEffect(() => {
     pickedProjectFieldsRef.current = new Map();
+    pickedPermissionModesRef.current = new Map();
   }, [newSessionTrigger, selectedProjectPath, selectedSessionId]);
 
   // A new chat starts from what the project's latest session ran with.
@@ -715,6 +730,13 @@ export function useChatProviderState({
     };
   }, [newSessionTrigger, provider, selectedProjectPath, selectedSessionId]);
 
+  // Read from the preference store, not once on mount: preferences arrive
+  // from the server after login, and Settings can be saved while a chat is open.
+  const settingsPermissionMode = useSyncExternalStore(
+    subscribeToUserPreferences,
+    () => readSettingsPermissionMode(provider),
+  );
+
   useEffect(() => {
     const validModes = getPermissionModesForProvider(provider);
     // The per-session key answers until the backend row has loaded, and for
@@ -727,13 +749,32 @@ export function useChatProviderState({
     // mode chosen beforehand would snap back to the default as soon as the
     // session id appears.
     const providerSavedMode = localStorage.getItem(`permissionMode-last-${provider}`) as PermissionMode | null;
-    const savedMode = [sessionSavedMode, activeProjectSelection?.permissionMode, providerSavedMode].find(
+    // A mode the user picked in this new chat is the one choice here that is
+    // newer than Settings. Read from this tab's memory, not from the
+    // per-provider key, which another tab may have written since.
+    const pickedInThisChat = selectedSessionId ? null : pickedPermissionModesRef.current.get(provider) ?? null;
+    const savedMode = [
+      sessionSavedMode,
+      pickedInThisChat,
+      // Above what the project last ran with and above an older pick: the
+      // mode chosen in Settings is the one every chat is meant to start in.
+      settingsPermissionMode,
+      activeProjectSelection?.permissionMode,
+      providerSavedMode,
+    ].find(
       (mode): mode is PermissionMode => Boolean(mode && validModes.includes(mode as PermissionMode)),
     );
     setPermissionMode(savedMode ?? getDefaultPermissionModeForProvider(provider));
   }, [
     selectedSessionId,
     provider,
+    settingsPermissionMode,
+    // A New Session click ends the chat a pick was made in, and with it the
+    // pick's place above the Settings mode.
+    newSessionTrigger,
+    // So does a switch to another project. Its selection can still be loading
+    // or have failed, and then nothing else here changes with the switch.
+    selectedProjectPath,
     activeSessionSelection?.permissionMode,
     activeProjectSelection?.permissionMode,
     getDefaultPermissionModeForProvider,
@@ -756,6 +797,11 @@ export function useChatProviderState({
     // the real id arrives (and for future sessions of this provider).
     localStorage.setItem(lastModeKey, nextMode);
     clearProjectSelectionField(provider, 'permissionMode');
+    // Every chat has a map of its own, so this one names the chat the pick is
+    // for, also after the user has moved on to another.
+    const chatPicks = pickedPermissionModesRef.current;
+    const previousPick = chatPicks.get(provider);
+    chatPicks.set(provider, nextMode);
     if (!target) {
       return;
     }
@@ -789,6 +835,16 @@ export function useChatProviderState({
           localStorage.removeItem(key);
         } else {
           localStorage.setItem(key, previous);
+        }
+      }
+      // The pick this tab remembers goes back too, or the next restore would
+      // bring the refused mode in again. Only in the chat it was made in: a
+      // new chat opened since may hold a pick of the same mode.
+      if (chatPicks.get(provider) === nextMode) {
+        if (previousPick) {
+          chatPicks.set(provider, previousPick);
+        } else {
+          chatPicks.delete(provider);
         }
       }
       setSessionSelection((current) => (
@@ -1051,26 +1107,10 @@ export function useChatProviderState({
   // The open session's model wins over the per-provider default, so switching
   // sessions shows (and sends) what each session actually runs with. What it
   // has not recorded comes from the project's latest session.
-  const storedModel = sessionModel ?? projectModel ?? providerModels[provider];
-  const modelOption = getModelOption(provider, storedModel);
-  // A session can carry an Antigravity model the account no longer lists (one
-  // recorded from the offline catalog); the CLI then runs its default, so show that.
-  const antigravityCatalog = provider === 'antigravity' ? providerModelCatalog.antigravity : undefined;
-  const unlistedFallback = !modelOption && antigravityCatalog?.OPTIONS.length ? antigravityCatalog.DEFAULT : null;
-  const currentProviderModel = modelOption?.value ?? unlistedFallback ?? storedModel;
-  const variantEffort = storedVariantEffort(modelOption, storedModel);
-  const sessionVariantEffort = sessionModel ? variantEffort : undefined;
-  const inheritedEffort = !sessionModel && projectModel && variantEffort
-    ? variantEffort
-    : providerEfforts[provider] ?? variantEffort;
-  const displayedProviderModels = useMemo(() => {
-    const antigravityModel = getModelOption('antigravity', providerModels.antigravity)?.value ?? providerModels.antigravity;
-    return {
-      ...providerModels,
-      antigravity: antigravityModel,
-      ...(projectModel ? { [provider]: getModelOption(provider, projectModel)?.value ?? projectModel } : {}),
-    };
-  }, [getModelOption, projectModel, provider, providerModels]);
+  const currentProviderModel = sessionModel ?? projectModel ?? providerModels[provider];
+  const displayedProviderModels = useMemo(() => (
+    projectModel ? { ...providerModels, [provider]: projectModel } : providerModels
+  ), [projectModel, provider, providerModels]);
   const currentProviderEffortOptions = useMemo(() => {
     return getEffortOptionsForModel(provider, currentProviderModel);
   }, [currentProviderModel, getEffortOptionsForModel, provider]);
@@ -1079,18 +1119,16 @@ export function useChatProviderState({
       provider,
       currentProviderModel,
       activeSessionSelection?.effort
-        ?? sessionVariantEffort
         ?? projectEffort
-        ?? inheritedEffort
+        ?? providerEfforts[provider]
         ?? DEFAULT_EFFORT_VALUE,
     );
   }, [
-    activeSessionSelection?.effort,
-    sessionVariantEffort,
     projectEffort,
-    inheritedEffort,
+    activeSessionSelection?.effort,
     currentProviderModel,
     provider,
+    providerEfforts,
     reconcileStoredEffort,
   ]);
 

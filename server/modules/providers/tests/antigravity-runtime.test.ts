@@ -6,13 +6,16 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 
-import { parseAntigravityModelsStdout } from '@/modules/providers/list/antigravity/antigravity-models.provider.js';
+import { AntigravityProviderModels } from '@/modules/providers/list/antigravity/antigravity-models.provider.js';
+import { createAntigravityRuntime } from '@/modules/providers/list/antigravity/antigravity-runtime.provider.js';
 import { AntigravitySessionsProvider } from '@/modules/providers/list/antigravity/antigravity-sessions.provider.js';
-import { createAntigravityRuntime, resolveAntigravityPermissionArgs } from '@/modules/providers/list/antigravity/antigravity-runtime.provider.js';
-import type { AnyRecord, ProviderRuntimeContext, ProviderRuntimeWriter } from '@/shared/index.js';
-import type { SideQuestionRequest } from '@/shared/types.js';
+import type { AnyRecord, ProviderRuntimeContext, ProviderRuntimeWriter, SideQuestionRequest } from '@/shared/types.js';
 
 const sessionsProvider = new AntigravitySessionsProvider();
+/** The catalog of an account that `agy models` offers one model at two levels. */
+const readHydrogenCatalog = () => new AntigravityProviderModels({
+  readListing: async () => 'gemini-4-hydrogen-high\tHydrogen (High)\ngemini-4-hydrogen-low\tHydrogen (Low)\n',
+}).getSupportedModels();
 function createRuntimeContext(overrides: Partial<ProviderRuntimeContext> = {}): ProviderRuntimeContext {
   return {
     resolveProviderSessionId: () => null,
@@ -66,6 +69,9 @@ function createWriter(onMessage?: (message: AnyRecord) => void) {
   return { writer, messages, getProviderSessionId: () => id };
 }
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+/** The finished replies of a run, which every reader gets, streamed or not. */
+const readReplies = (messages: AnyRecord[]) => messages
+  .filter((message) => message.kind === 'text').map((message) => message.content);
 
 test('AGY forwards model effort and both attachment types through the shared prompt envelopes', async () => {
   const child = createFakeProcess();
@@ -161,32 +167,38 @@ test('AGY live tool events select the shared rows and preserve literal argument 
   assert.equal(results[0]?.content, 'tool output');
 });
 
-test('AGY does not pass effort to fixed models and rejects unsupported adjustable levels before spawning', async () => {
-  let launches = 0;
-  const child = createFakeProcess();
-  let flags: string[] = [];
-  const runtime = createAntigravityRuntime({ spawnProcess: (_command, args) => { launches += 1; flags = args; return child as never; } });
-  const { writer } = createWriter();
+test('AGY runs a model at its own default when it does not offer the chosen level', async () => {
   const context = createRuntimeContext({ getProviderModels: async () => ({
-    DEFAULT: 'fixed', OPTIONS: [{ value: 'fixed', label: 'Fixed' }, { value: 'adjustable', label: 'Adjustable', effort: { values: [{ value: 'low' }] } }],
+    DEFAULT: 'fixed',
+    OPTIONS: [
+      { value: 'fixed', label: 'Fixed' },
+      { value: 'adjustable', label: 'Adjustable', effort: { values: [{ value: 'low' }] } },
+    ],
   }) });
-  const pending = runtime.run('hello', { model: 'fixed', effort: 'high' }, writer, context);
-  await tick(); assert.equal(flags.includes('--effort'), false); finish(child); await pending;
-  await assert.rejects(runtime.run('hello', { model: 'adjustable', effort: 'max' }, writer, context), /Unsupported Antigravity effort/);
-  assert.equal(launches, 1);
+  for (const { model, effort, expected } of [
+    { model: 'fixed', effort: 'high', expected: ['--model', 'fixed'] },
+    { model: 'adjustable', effort: 'max', expected: ['--model', 'adjustable'] },
+    { model: 'adjustable', effort: 'low', expected: ['--model', 'adjustable', '--effort', 'low'] },
+  ]) {
+    const child = createFakeProcess();
+    let args: string[] = [];
+    const runtime = createAntigravityRuntime({ spawnProcess: (_command, flags) => { args = flags; return child as never; } });
+    const pending = runtime.run('hello', { model, effort }, createWriter().writer, context);
+    await tick();
+    assert.deepEqual(args.slice(4, 4 + expected.length), expected);
+    assert.equal(args.includes('--effort'), expected.includes('--effort'));
+    finish(child);
+    await pending;
+  }
 });
 
-test('AGY starts a resumed run when the recorded model and requested level used to conflict', async () => {
-  const catalog = parseAntigravityModelsStdout(
-    'gemini-4-hydrogen-high\tHydrogen (High)\ngemini-4-hydrogen-low\tHydrogen (Low)\n',
-  );
+test('AGY resumes a recorded model at the requested level, asking for the catalog only when it needs it', async () => {
+  const catalog = await readHydrogenCatalog();
   for (const selection of [
-    { recordedModel: 'gemini-4-hydrogen-high', request: 'low', recorded: 'high', nativeModel: 'gemini-4-hydrogen-low', probes: 1 },
-    { recordedModel: 'gemini-4-hydrogen', request: 'default', recorded: 'low', nativeModel: 'gemini-4-hydrogen', probes: 0 },
-    { recordedModel: 'gemini-4-hydrogen-high', request: 'default', recorded: 'high', nativeModel: 'gemini-4-hydrogen', probes: 1 },
-    { recordedModel: 'gemini-4-hydrogen', request: undefined, recorded: 'low', nativeModel: 'gemini-4-hydrogen-low', probes: 1 },
-    { recordedModel: 'gemini-4-hydrogen', request: undefined, recorded: 'max', nativeModel: 'gemini-4-hydrogen', probes: 1 },
-    { recordedModel: 'gemini-4-hydrogen-low', request: undefined, recorded: undefined, nativeModel: 'gemini-4-hydrogen-low', probes: 0 },
+    { recordedModel: 'gemini-4-hydrogen', effort: 'low', nativeModel: 'gemini-4-hydrogen-low', probes: 1 },
+    { recordedModel: 'gemini-4-hydrogen-high', effort: 'default', nativeModel: 'gemini-4-hydrogen-high', probes: 0 },
+    { recordedModel: 'gemini-4-hydrogen', effort: 'default', nativeModel: 'gemini-4-hydrogen', probes: 0 },
+    { recordedModel: 'gemini-4-hydrogen-low', effort: undefined, nativeModel: 'gemini-4-hydrogen-low', probes: 0 },
   ]) {
     const child = createFakeProcess();
     let args: string[] = [];
@@ -196,10 +208,9 @@ test('AGY starts a resumed run when the recorded model and requested level used 
       return child as never;
     } });
     const { writer } = createWriter();
-    const pending = runtime.run('Continue', { sessionId: 'app-id', effort: selection.request }, writer, createRuntimeContext({
+    const pending = runtime.run('Continue', { sessionId: 'app-id', effort: selection.effort }, writer, createRuntimeContext({
       resolveProviderSessionId: () => 'native-id',
       resolveResumeModel: async () => selection.recordedModel,
-      readRecordedEffort: (sessionId) => sessionId === 'app-id' ? selection.recorded : undefined,
       getProviderModels: async () => { probes += 1; return catalog; },
     }));
     await tick();
@@ -207,6 +218,27 @@ test('AGY starts a resumed run when the recorded model and requested level used 
     assert.equal(args[args.indexOf('--model') + 1], selection.nativeModel);
     assert.equal(args.includes('--effort'), false);
     assert.equal(probes, selection.probes);
+    finish(child);
+    await pending;
+  }
+});
+
+test('AGY starts without a model on "Default", since the CLI refuses it as a model id', async () => {
+  for (const options of [
+    { model: 'default' },
+    { model: 'default', effort: 'default' },
+    // Left over from another model; "Default" has no levels to pick from.
+    { model: 'default', effort: 'high' },
+  ]) {
+    const child = createFakeProcess();
+    let args: string[] = [];
+    const runtime = createAntigravityRuntime({ spawnProcess: (_command, flags) => { args = flags; return child as never; } });
+    const pending = runtime.run('hello', options, createWriter().writer, createRuntimeContext({
+      getProviderModels: readHydrogenCatalog,
+    }));
+    await tick();
+    assert.equal(args.includes('--model'), false);
+    assert.equal(args.includes('--effort'), false);
     finish(child);
     await pending;
   }
@@ -234,13 +266,10 @@ test('AGY side questions stream on an independent native snapshot with enforced 
     spawnProcess: (_command, flags) => { args = flags; return child as never; },
   });
   const chunks: string[] = [];
-  const pending = runtime.askSideQuestion!(sideQuestion(), { delta: (text) => chunks.push(text) }, createRuntimeContext({
-    readRecordedEffort: (sessionId) => sessionId === 'parent-app' ? 'low' : undefined,
-    getProviderModels: async () => parseAntigravityModelsStdout('agy-model-low\tModel (Low)\nagy-model-high\tModel (High)'),
-  }));
+  const pending = runtime.askSideQuestion!(sideQuestion(), { delta: (text) => chunks.push(text) }, createRuntimeContext());
   await tick();
   assert.equal(args[args.indexOf('--conversation') + 1], 'side-native');
-  assert.equal(args[args.indexOf('--model') + 1], 'agy-model-low');
+  assert.equal(args[args.indexOf('--model') + 1], 'agy-model');
   assert.equal(args.includes('--effort'), false);
   assert.equal(args[args.indexOf('--mode') + 1], 'plan');
   assert.equal(args[args.indexOf('--agent') + 1], 'readonly-agent');
@@ -254,10 +283,16 @@ test('AGY side questions stream on an independent native snapshot with enforced 
   assert.match(JSON.parse(stdin).message.content, /Side conversation boundary/);
   assert.match(JSON.parse(stdin).message.content, /Which file was discussed/);
   assert.equal(runtime.abort('parent-app'), false, 'side questions never claim the parent process slot');
-  emitEvent(child, { event: 'step_update', step_update: { conversation_id: 'side-native', step_type: 'agent_response', text_delta: 'src/main.ts' } });
+  const emitStep = (step_index: number, text_delta: string) => emitEvent(child, { event: 'step_update', step_update: {
+    conversation_id: 'side-native', step_type: 'agent_response', step_index, text_delta,
+  } });
+  emitInit(child, 'side-native');
+  emitStep(1, 'Looking it up…');
+  emitStep(3, 'src/');
+  emitStep(3, 'main.ts');
   finish(child, 'side-native', 'src/main.ts');
-  assert.deepEqual(await pending, { status: 'done', answer: 'src/main.ts' });
-  assert.deepEqual(chunks, ['src/main.ts']);
+  assert.deepEqual(await pending, { status: 'done', answer: 'Looking it up…\n\nsrc/main.ts' });
+  assert.deepEqual(chunks, ['Looking it up…', '\n\nsrc/', 'main.ts']);
   assert.equal(disposed, true);
 });
 
@@ -318,12 +353,64 @@ test('AGY side-question startup failures and dismiss during snapshot always disp
   }
 });
 
-test('Antigravity permission modes map to native controls', () => {
-  assert.deepEqual(resolveAntigravityPermissionArgs('plan'), ['--mode', 'plan']);
-  assert.deepEqual(resolveAntigravityPermissionArgs('acceptEdits'), ['--mode', 'accept-edits']);
-  assert.deepEqual(resolveAntigravityPermissionArgs('auto'), ['--mode', 'auto']);
-  assert.deepEqual(resolveAntigravityPermissionArgs('bypassPermissions'), ['--dangerously-skip-permissions']);
-  assert.deepEqual(resolveAntigravityPermissionArgs('default'), ['--settings', JSON.stringify({ agentMode: '', toolPermission: 'request-review' })]);
+test('a run that cannot ask passes the permission mode on as native flags', async () => {
+  const review = ['--settings', JSON.stringify({ agentMode: '', toolPermission: 'request-review' }), '--dangerously-skip-permissions=false'];
+  for (const [permissionMode, expected] of [
+    ['plan', ['--mode', 'plan']],
+    ['acceptEdits', ['--mode', 'accept-edits']],
+    ['auto', ['--mode', 'auto', '--dangerously-skip-permissions=false']],
+    ['bypassPermissions', ['--dangerously-skip-permissions']],
+    ['default', review],
+    [undefined, review],
+  ] as const) {
+    const child = createFakeProcess();
+    let args: string[] = [];
+    const runtime = createAntigravityRuntime({ spawnProcess: (_command, flags) => { args = flags; return child as never; } });
+    const run = runtime.run('hi', { permissionMode }, createWriter().writer, createRuntimeContext());
+    await tick();
+    assert.deepEqual(args.slice(4), expected);
+    finish(child);
+    await run;
+  }
+});
+
+test('AGY sends each finished message once, and its pieces before it only when asked to stream', async () => {
+  for (const streamsText of [true, false]) {
+    const child = createFakeProcess();
+    const runtime = createAntigravityRuntime({ spawnProcess: () => child as never });
+    const { writer, messages } = createWriter();
+    const pending = runtime.run('Read', { streamsText }, writer, createRuntimeContext());
+    await tick();
+    emitInit(child);
+    emitDelta(child, '\n');
+    emitDelta(child, 'Reading ');
+    emitDelta(child, 'the file.');
+    emitEvent(child, { event: 'step_update', step_update: {
+      step_type: 'tool', step_index: 2, state: 'DONE',
+      tool_info: { name: 'read_file', parameters: { path: 'a.txt' }, output: 'contents' },
+    } });
+    emitDelta(child, 'It says hello.');
+    finish(child, 'native-id', 'It says hello.');
+    await pending;
+
+    const shown = messages
+      .filter((message) => ['stream_delta', 'text', 'tool_use', 'tool_result'].includes(message.kind))
+      .map((message) => [message.kind, message.content, message.startsStreamedText ?? message.replacesStreamedText]);
+    assert.deepEqual(shown, streamsText ? [
+      ['stream_delta', '\nReading ', true],
+      ['stream_delta', 'the file.', undefined],
+      ['text', 'Reading the file.', true],
+      ['tool_use', undefined, undefined],
+      ['tool_result', 'contents', undefined],
+      ['stream_delta', 'It says hello.', true],
+      ['text', 'It says hello.', true],
+    ] : [
+      ['text', 'Reading the file.', undefined],
+      ['tool_use', undefined, undefined],
+      ['tool_result', 'contents', undefined],
+      ['text', 'It says hello.', undefined],
+    ]);
+  }
 });
 
 test('AGY binds init before exit and streams split NDJSON without repeating result text', async () => {
@@ -335,7 +422,7 @@ test('AGY binds init before exit and streams split NDJSON without repeating resu
   } });
   const output = createWriter();
   let completed = false;
-  const run = runtime.run('Hi', { cwd: '/workspace', sessionId: 'app', permissionMode: 'acceptEdits' },
+  const run = runtime.run('Hi', { cwd: '/workspace', sessionId: 'app', permissionMode: 'acceptEdits', streamsText: true },
     output.writer, createRuntimeContext()).then(() => { completed = true; });
   await tick();
   const init = JSON.stringify({ event: 'init', conversation_id: 'own-id' }) + '\n';
@@ -344,6 +431,7 @@ test('AGY binds init before exit and streams split NDJSON without repeating resu
   assert.equal(output.getProviderSessionId(), 'own-id');
   assert.equal(completed, false);
   finish(child, 'own-id', 'assistant response'); await run;
+  assert.deepEqual(readReplies(output.messages), ['assistant response']);
   assert.equal(output.messages.filter((m) => m.kind === 'stream_delta').map((m) => m.content).join(''), 'assistant response');
   assert.equal(output.messages.filter((m) => m.kind === 'session_created').length, 1);
   assert.equal(output.messages.filter((m) => m.kind === 'complete').length, 1);
@@ -382,13 +470,14 @@ test('stream parser preserves split UTF-8 and filters control tags, excluding su
   const child = createFakeProcess();
   const runtime = createAntigravityRuntime({ spawnProcess: () => child as never });
   const output = createWriter();
-  const run = runtime.run('Hi', {}, output.writer, createRuntimeContext()); await tick(); emitInit(child);
+  const run = runtime.run('Hi', { streamsText: true }, output.writer, createRuntimeContext()); await tick(); emitInit(child);
   const event = JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: '한🙂字<WAITING_FOR_E' } }) + '\n';
   for (const byte of Buffer.from(event)) child.stdout.write(Buffer.from([byte]));
   emitDelta(child, 'VENTS></WAITING_FOR_EVENTS> done');
   child.stderr.write('diagnostic '.repeat(20000));
   finish(child); await run;
   assert.equal(output.messages.filter((m) => m.kind === 'stream_delta').map((m) => m.content).join(''), '한🙂字 done');
+  assert.deepEqual(readReplies(output.messages), ['한🙂字 done']);
   assert.equal(output.messages.some((m) => String(m.content).includes('diagnostic')), false);
 });
 
@@ -402,7 +491,16 @@ test('failure diagnostics are bounded and never appear as assistant text', async
   await rejection;
   const errors = output.messages.filter((m) => m.kind === 'error');
   assert.equal(errors.length, 1); assert.ok(String(errors[0].content).length < 66000);
-  assert.equal(output.messages.some((m) => m.kind === 'stream_delta'), false);
+
+  const reporting = createFakeProcess();
+  const reported = createWriter();
+  const failing = createAntigravityRuntime({ spawnProcess: () => reporting as never })
+    .run('Hi', {}, reported.writer, createRuntimeContext());
+  const reportedRejection = assert.rejects(failing); await tick(); emitInit(reporting);
+  emitEvent(reporting, { event: 'result', result: { conversation_id: 'native-id', status: 'ERROR', error: 'x'.repeat(100_000) } });
+  reporting.emit('close', 1, null); await reportedRejection;
+  assert.equal(reported.messages.find((m) => m.kind === 'error')?.content.length, 65536);
+  assert.deepEqual(readReplies(output.messages), []);
 });
 
 test('a result-only response is retained and a failing result cannot be reported successful', async () => {
@@ -416,7 +514,7 @@ test('a result-only response is retained and a failing result cannot be reported
     emitEvent(child, { event: 'result', result: { conversation_id: 'native-id', status, response: 'answer', error: 'quota' } });
     child.emit('close', 0, null); await checked;
     assert.equal(output.messages.find((m) => m.kind === 'complete')?.exitCode, status === 'SUCCESS' ? 0 : 1);
-    assert.equal(output.messages.filter((m) => m.kind === 'stream_delta').map((m) => m.content).join(''), status === 'SUCCESS' ? 'answer' : '');
+    assert.deepEqual(readReplies(output.messages), status === 'SUCCESS' ? ['answer'] : []);
   }
 });
 
@@ -433,7 +531,9 @@ test('abort retains a stubborn process through SIGTERM and escalates to SIGKILL'
   assert.equal(output.messages.some((m) => m.kind === 'complete'), false);
 });
 
-test('an aborted old process exiting cannot erase its replacement or kill it later', async () => {
+test('an aborted old process exiting cannot erase its replacement or kill it later', async (t) => {
+  // Mocked, so a slow machine cannot reach the kill deadline before the process exits.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const children = [createFakeProcess(false), createFakeProcess(false)]; let index = 0;
   const runtime = createAntigravityRuntime({ spawnProcess: () => children[index++] as never, abortTimeoutMs: 20 });
   const oldRun = runtime.run('old', { sessionId: 'same' }, createWriter().writer, createRuntimeContext());
@@ -442,7 +542,7 @@ test('an aborted old process exiting cannot erase its replacement or kill it lat
   await tick(); children[0].emit('exit', null, 'SIGTERM'); children[0].emit('close', null, 'SIGTERM'); await oldRun;
   assert.equal(await runtime.abort('same'), true); assert.deepEqual(children[1].signals, ['SIGTERM']);
   children[1].emit('close', null, 'SIGTERM'); await newRun;
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  t.mock.timers.tick(30);
   assert.deepEqual(children[0].signals, ['SIGTERM']); assert.deepEqual(children[1].signals, ['SIGTERM']);
 });
 
@@ -510,13 +610,27 @@ test('configured executable receives multiline leading-dash prompt only on stdin
     await chmod(executable, 0o755); process.env.AGY_CLI_PATH = `"${executable}"`;
     const output = createWriter(); const prompt = '-secret prompt\nsecond line';
     await createAntigravityRuntime().run(prompt, {}, output.writer, createRuntimeContext());
-    assert.equal(output.messages.find((m) => m.kind === 'stream_delta')?.content, prompt);
+    assert.deepEqual(readReplies(output.messages), [prompt]);
   } finally {
     if (previous === undefined) delete process.env.AGY_CLI_PATH; else process.env.AGY_CLI_PATH = previous;
     await rm(root, { recursive: true, force: true });
   }
 });
 
+
+test('a run aborted after its process exited settles although a child still holds the pipes', async () => {
+  const child = createFakeProcess(false);
+  const runtime = createAntigravityRuntime({ spawnProcess: () => child as never, drainTimeoutMs: 20 });
+  const run = runtime.run('probe', { sessionId: 'app' }, createWriter().writer, createRuntimeContext());
+  await tick();
+  emitInit(child);
+  child.emit('exit', 0, null);
+  assert.equal(await runtime.abort('app'), true);
+  const keepAlive = setTimeout(() => {}, 500);
+  await run;
+  clearTimeout(keepAlive);
+  assert.equal(child.stdout.destroyed, true);
+});
 
 test('abort after exit suppresses output until close', async () => {
   const child = createFakeProcess(false);
@@ -533,17 +647,20 @@ test('abort after exit suppresses output until close', async () => {
   assert.ok(!messages.some((message) => ['session_created', 'stream_delta', 'text', 'complete'].includes(String(message.kind))));
 });
 
-for (const emptyDelta of [false, true]) {
-  test(`terminal text survives ${emptyDelta ? 'an empty delta' : 'a literal marker prefix'}`, async () => {
+for (const { name, delta, response } of [
+  { name: 'a literal marker prefix', delta: null, response: 'literal <' },
+  { name: 'an empty delta', delta: '', response: 'present answer' },
+  { name: 'a delta of control tags only', delta: '<WAITING_FOR_EVENTS></WAITING_FOR_EVENTS>', response: 'answer' },
+]) {
+  test(`terminal text survives ${name}`, async () => {
     const child = createFakeProcess();
     const output = createWriter();
     const runtime = createAntigravityRuntime({ spawnProcess: () => child as never });
     const pending = runtime.run('prompt', {}, output.writer, createRuntimeContext());
     await tick(); emitInit(child);
-    if (emptyDelta) emitDelta(child, '');
-    const response = emptyDelta ? 'present answer' : 'literal <';
+    if (delta !== null) emitDelta(child, delta);
     finish(child, 'native-id', response); await pending;
-    assert.equal(output.messages.filter((m) => m.kind === 'stream_delta').map((m) => m.content).join(''), response);
+    assert.deepEqual(readReplies(output.messages), [response]);
   });
 }
 
@@ -590,7 +707,7 @@ for (const outcome of ['success', 'failure', 'abort'] as const) {
 }
 
 for (const stage of ['model', 'catalog']) {
-  test(`review regression: cancellation wins over rejected ${stage} startup lookup`, async () => {
+  test(`cancellation wins over rejected ${stage} startup lookup`, async () => {
     let reject!: (error: Error) => void;
     const lookup = new Promise<never>((_resolve, failure) => { reject = failure; });
     const output = createWriter();
@@ -608,7 +725,7 @@ for (const stage of ['model', 'catalog']) {
   });
 }
 
-test('review-2 regression: a stalled side question times out and disposes after close', async () => {
+test('a stalled side question times out and disposes after close', async () => {
   const child = createFakeProcess(false);
   let disposed = false;
   const runtime = createAntigravityRuntime({
@@ -635,7 +752,7 @@ test('review-2 regression: a stalled side question times out and disposes after 
 });
 
 
-for (const rejectProbe of [false, true]) test(`review-4 regression: abort wins during install probe (reject=${rejectProbe})`, async () => {
+for (const rejectProbe of [false, true]) test(`abort wins during install probe (reject=${rejectProbe})`, async () => {
   let release!: () => void;
   const probe = new Promise<boolean>((resolve, reject) => { release = () => rejectProbe ? reject(new Error('probe failed')) : resolve(false); });
   const child = createFakeProcess(); const output = createWriter();
@@ -648,7 +765,7 @@ for (const rejectProbe of [false, true]) test(`review-4 regression: abort wins d
 });
 
 
-test('review-5 regression: successful side process exit cancels deadline during inherited pipe drain', async () => {
+test('successful side process exit cancels deadline during inherited pipe drain', async () => {
   const child = createFakeProcess();
   const runtime = createAntigravityRuntime({ sideQuestionTimeoutMs: 30, drainTimeoutMs: 60,
     spawnProcess: () => child as never,
@@ -663,7 +780,7 @@ test('review-5 regression: successful side process exit cancels deadline during 
   finally { clearTimeout(keepAlive); }
 });
 
-test('review-5 regression: missing executable receives install guidance', async () => {
+test('missing executable receives install guidance', async () => {
   const child = createFakeProcess(); const output = createWriter();
   const runtime = createAntigravityRuntime({ spawnProcess: () => child as never });
   const pending = runtime.run('probe', {}, output.writer, createRuntimeContext());
@@ -673,7 +790,7 @@ test('review-5 regression: missing executable receives install guidance', async 
 });
 
 
-test('review-6 regression: native terminal error before init is preserved without binding', async () => {
+test('native terminal error before init is preserved without binding', async () => {
   const child = createFakeProcess(); const output = createWriter();
   const runtime = createAntigravityRuntime({ spawnProcess: () => child as never });
   const pending = runtime.run('/model', {}, output.writer, createRuntimeContext());
@@ -683,7 +800,7 @@ test('review-6 regression: native terminal error before init is preserved withou
 });
 
 
-test('review-7 regression: a failed stdin prompt terminates the child but settles only after close', async () => {
+test('a failed stdin prompt terminates the child but settles only after close', async () => {
   const child = createFakeProcess(false); const output = createWriter();
   const runtime = createAntigravityRuntime({ spawnProcess: () => child as never });
   const pending = runtime.run('prompt', { sessionId: 'failed-stdin' }, output.writer, createRuntimeContext());
@@ -700,7 +817,7 @@ function createAcpHarness(
   options: AnyRecord = {},
   configOptions: AnyRecord[] = [],
   sessionExtra: AnyRecord = {},
-  contextOverrides: Partial<ProviderRuntimeContext> = {},
+  userId: number | null = null,
 ) {
   const child = createFakeProcess();
   const sent: AnyRecord[] = [];
@@ -725,13 +842,11 @@ function createAcpHarness(
   } });
   const { messages, writer, getProviderSessionId } = createWriter();
   writer.isWebSocketWriter = true;
+  writer.userId = userId;
   const run = runtime.run('please run the tool', { sessionId: 'app', permissionMode: 'default', ...options },
     writer, createRuntimeContext({
       resolveProviderSessionId: () => providerSessionId,
-      getProviderModels: async () => parseAntigravityModelsStdout(
-        'gemini-4-hydrogen-high\tHydrogen (High)\ngemini-4-hydrogen-low\tHydrogen (Low)',
-      ),
-      ...contextOverrides,
+      getProviderModels: readHydrogenCatalog,
     }));
   const ask = (id: string, sessionId = nativeId, options = [
     { optionId: 'always', kind: 'allow_always' },
@@ -784,12 +899,36 @@ test('AGY ACP default mode exposes one-time approvals and binds the native sessi
   assert.equal(acp.messages.at(-1)?.success, true);
 });
 
+test('AGY ACP tells the user once per approval, and a failing notification leaves the approval working', async (t) => {
+  t.mock.method(sessionsDb, 'getSessionById', () => null);
+  t.mock.method(sessionsDb, 'getSessionByProviderSessionId', () => null);
+  const reported: AnyRecord[] = [];
+  t.mock.method(notificationPreferencesDb, 'getPreferences', () => {
+    reported.push({});
+    throw new Error('notification lookup failed');
+  });
+  const acp = createAcpHarness(null, {}, [], {}, 1);
+  await tick();
+  assert.equal(reported.length, 0);
+
+  acp.ask('permit-1');
+  assert.equal(reported.length, 1);
+  const [pending] = (acp.runtime.permissions?.listPending('app') ?? []) as AnyRecord[];
+  acp.runtime.permissions?.resolve(pending.requestId, { allow: true });
+  assert.deepEqual(acp.result('permit-1'), { outcome: { outcome: 'selected', optionId: 'yes' } });
+  assert.equal(reported.length, 1, 'an answered approval is not reported again');
+
+  acp.reply(acp.sent.find((frame) => frame.method === 'session/prompt')?.id, { stopReason: 'end_turn' });
+  await acp.run;
+  assert.equal(acp.messages.at(-1)?.success, true);
+});
+
 test('AGY ACP waits two minutes, explains a timeout, and leaves the turn able to finish', async (t) => {
   const acp = createAcpHarness();
   await tick();
   t.mock.timers.enable({ apis: ['setTimeout'] });
   acp.ask('permit-timeout');
-  const [pending] = acp.runtime.permissions?.listPending('app') as AnyRecord[];
+  const [pending] = (acp.runtime.permissions?.listPending('app') ?? []) as AnyRecord[];
   t.mock.timers.tick(119_999);
   assert.equal(acp.result('permit-timeout'), undefined);
   t.mock.timers.tick(1);
@@ -809,7 +948,7 @@ test('AGY ACP waits two minutes, explains a timeout, and leaves the turn able to
 });
 
 test('AGY ACP applies the selected variant and waits for tool arguments before rendering a Bash row', async () => {
-  const acp = createAcpHarness('existing-native', { model: 'gemini-4-hydrogen-high', effort: 'low' }, [
+  const acp = createAcpHarness('existing-native', { model: 'gemini-4-hydrogen', effort: 'low' }, [
     { id: 'model', category: 'model', currentValue: 'neon', options: [{ value: 'gemini-4-hydrogen' }] },
     { id: 'thought_level', currentValue: 'high', options: [{ value: 'high' }, { value: 'low' }] },
   ]);
@@ -838,6 +977,19 @@ test('AGY ACP applies the selected variant and waits for tool arguments before r
   assert.equal(result?.content, 'hello');
   const prompt = acp.sent.find((frame) => frame.method === 'session/prompt');
   acp.reply(prompt?.id, { stopReason: 'end_turn' });
+  await acp.run;
+});
+
+test('AGY ACP leaves the model as the CLI has it on "Default"', async () => {
+  const acp = createAcpHarness('existing-native', { model: 'default' }, [
+    { id: 'model', category: 'model', currentValue: 'neon', options: [{ value: 'neon' }] },
+    { id: 'thought_level', currentValue: 'high', options: [{ value: 'high' }] },
+  ]);
+  await tick();
+  assert.equal(acp.sent.some((frame) => frame.method === 'session/set_config_option'), false);
+  const prompt = acp.sent.find((frame) => frame.method === 'session/prompt');
+  assert.ok(prompt);
+  acp.reply(prompt.id, { stopReason: 'end_turn' });
   await acp.run;
 });
 
@@ -913,7 +1065,7 @@ test('AGY without ACP uses protected headless mode and surfaces native denied ac
   assert.match(notice?.content, /Headless runs automatically deny/);
   assert.match(notice?.content, /permission rules/);
   assert.equal(messages.some((message) => message.kind === 'permission_request'), false);
-  assert.equal(messages.find((message) => message.kind === 'stream_delta')?.content, 'response still delivered');
+  assert.deepEqual(readReplies(messages), ['response still delivered']);
   assert.equal(messages.at(-1)?.kind, 'complete');
   assert.equal(messages.at(-1)?.success, true);
 });
@@ -987,7 +1139,7 @@ test('AGY bypass mode keeps the headless skip-permissions run', async () => {
 });
 
 test('AGY ACP streams thoughts as rows, ends text before each tool card and reports the context window', async () => {
-  const acp = createAcpHarness();
+  const acp = createAcpHarness(null, { streamsText: true });
   await tick();
   assert.deepEqual(acp.sent.find((frame) => frame.method === 'initialize')?.params.clientCapabilities,
     { elicitation: { form: {} } }, 'ask_question must be able to wait for a form answer');
@@ -1016,9 +1168,9 @@ test('AGY ACP streams thoughts as rows, ends text before each tool card and repo
   acp.reply(prompt?.id, { stopReason: 'end_turn', usage: { inputTokens: 40, outputTokens: 2 } });
   await acp.run;
 
-  const rows = acp.messages.filter((message) => ['thinking', 'stream_delta', 'stream_end', 'tool_use', 'tool_result'].includes(message.kind));
+  const rows = acp.messages.filter((message) => ['thinking', 'stream_delta', 'text', 'tool_use', 'tool_result'].includes(message.kind));
   assert.deepEqual(rows.map((message) => message.kind), [
-    'thinking', 'stream_delta', 'stream_end', 'tool_use', 'tool_result', 'tool_use', 'tool_result', 'tool_use', 'tool_result', 'stream_delta',
+    'thinking', 'stream_delta', 'text', 'tool_use', 'tool_result', 'tool_use', 'tool_result', 'tool_use', 'tool_result', 'stream_delta', 'text',
   ]);
   assert.equal(rows[0]?.content, 'Planning the listing.');
   const results = acp.messages.filter((message) => message.kind === 'tool_result');
@@ -1084,15 +1236,12 @@ test('AGY ACP answers ask_question forms from the question panel and folds the a
   assert.deepEqual(acp.result('form-3'), { action: 'cancel' });
 });
 
-test('AGY ACP starts without listing models and keeps the session model when the recorded one is gone', async () => {
-  let catalogReads = 0;
+test('AGY ACP selects the family and level, and keeps the session model when the recorded one is gone', async () => {
   const config = [
     { id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }, { value: 'gemini-4-hydrogen' }] },
     { id: 'thought_level', currentValue: 'medium', options: [{ value: 'medium' }, { value: 'high' }] },
   ];
-  const countReads = { getProviderModels: async () => { catalogReads += 1; return parseAntigravityModelsStdout('gemini-4-neon-high\tNeon (High)'); } };
-  // `agy models` takes seconds; ACP validates the family and level itself.
-  const chosen = createAcpHarness(null, { model: 'gemini-4-hydrogen', effort: 'high' }, config, {}, countReads);
+  const chosen = createAcpHarness(null, { model: 'gemini-4-hydrogen', effort: 'high' }, config);
   await tick();
   assert.deepEqual(chosen.sent.filter((frame) => frame.method === 'session/set_config_option')
     .map(({ params }) => [params.configId, params.value]), [['model', 'gemini-4-hydrogen'], ['thought_level', 'high']]);
@@ -1100,11 +1249,10 @@ test('AGY ACP starts without listing models and keeps the session model when the
   await chosen.run;
 
   // A model recorded from an old fallback catalog is not offered any more.
-  const stale = createAcpHarness(null, { model: 'gemini-3.8-flash', effort: 'default' }, config, {}, countReads);
+  const stale = createAcpHarness(null, { model: 'gemini-3.8-flash', effort: 'default' }, config);
   await tick();
   assert.deepEqual(stale.sent.filter((frame) => frame.method === 'session/set_config_option'), []);
   assert.ok(stale.sent.some((frame) => frame.method === 'session/prompt'), 'the turn runs on the session model');
   stale.reply(stale.sent.find((frame) => frame.method === 'session/prompt')?.id, { stopReason: 'end_turn' });
   await stale.run;
-  assert.equal(catalogReads, 0);
 });

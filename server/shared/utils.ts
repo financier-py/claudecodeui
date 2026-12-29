@@ -13,10 +13,10 @@ import {
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import readline from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 
-import crossSpawn from 'cross-spawn';
+import spawn from 'cross-spawn';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 
 import { parseFrontMatter } from '@/shared/frontmatter.js';
@@ -34,302 +34,6 @@ import type {
   WorkspacePathValidationResult,
 } from '@/shared/types.js';
 
-//----------------- NATIVE PROVIDER STORAGE ------------
-/**
- * Providers' AGY history and snapshot readers use this strict protobuf wire
- * decoder. It preserves repeated fields and unknown length-delimited bytes;
- * it rejects truncated/unsupported wire types instead of guessing a boundary.
- * Snapshot readers may validate field-specific wire types before values lose
- * their wire identity; other history readers retain the existing value API.
- */
-export function readProtobufFields(payload: Buffer, validateWireType?: (field: number, wire: number) => void): Map<number, Array<bigint | Buffer>> {
-  const fields = new Map<number, Array<bigint | Buffer>>();
-  let offset = 0;
-  const varint = (): bigint => {
-    let value = 0n;
-    for (let shift = 0n; shift < 70n && offset < payload.length; shift += 7n) {
-      const byte = payload[offset++];
-      if (shift === 63n && byte > 1) throw new Error('Invalid protobuf varint');
-      value |= BigInt(byte & 127) << shift;
-      if (!(byte & 128)) return value;
-    }
-    throw new Error('Incomplete protobuf varint');
-  };
-  while (offset < payload.length) {
-    const key = varint();
-    const field = Number(key >> 3n);
-    const wire = Number(key & 7n);
-    if (field < 1 || field > 0x1fffffff) throw new Error('Invalid protobuf field');
-    validateWireType?.(field, wire);
-    let value: bigint | Buffer;
-    if (wire === 0) value = varint();
-    else {
-      const size = wire === 2 ? Number(varint()) : wire === 1 ? 8 : wire === 5 ? 4 : -1;
-      if (size < 0 || !Number.isSafeInteger(size) || size > payload.length - offset) {
-        throw new Error('Incomplete or unsupported protobuf field');
-      }
-      value = payload.subarray(offset, offset + size);
-      offset += size;
-    }
-    const values = fields.get(field) ?? [];
-    values.push(value);
-    fields.set(field, values);
-  }
-  return fields;
-}
-
-/**
- * Providers' AGY runtime and usage reader normalize native request counters.
- * Native input includes cached input and output includes thinking: neither is
- * added a second time. No guessed context window or subscription quota is set.
- */
-export function normalizeAntigravityTokenUsage(raw: unknown) {
-  const usage = readObjectRecord(raw);
-  const count = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
-  const inputTokens = count(usage?.input_tokens);
-  const outputTokens = count(usage?.output_tokens);
-  return {
-    used: inputTokens + outputTokens,
-    inputTokens,
-    outputTokens,
-    cacheReadTokens: count(usage?.cache_read_tokens),
-    breakdown: { input: inputTokens, output: outputTokens },
-  };
-}
-
-// ---------------------------
-//----------------- ANTIGRAVITY MODEL VARIANTS ------------
-/**
- * Reads the level suffix of an Antigravity model ID. The provider's model
- * catalog and runtimes use this to identify possible variants. Callers must
- * still confirm family membership in the applicable catalog or ACP selector.
- */
-export function parseAntigravityModelVariant(model: string): { family: string; level: string } | null {
-  const match = /^(.+)-(low|medium|high|xhigh|max)$/.exec(model);
-  return match ? { family: match[1], level: match[2] } : null;
-}
-
-// ---------------------------
-//----------------- ANTIGRAVITY TOOL DISPLAY ------------
-/**
- * Where AGY tool arguments come from. `native` values keep their JSON types
- * (ACP and stream-json events, `transcript_full.jsonl`); `serialized` values are
- * each written as their own JSON literal (`transcript.jsonl`: `"Overwrite": "true"`).
- */
-type AntigravityToolArgsSource = 'native' | 'serialized';
-
-const ANTIGRAVITY_CLIPPED_VALUE = /<truncated \d+ bytes>/;
-
-/** Decodes one serialized argument; a clipped or plain value stays a string. */
-function decodeSerializedAntigravityValue(value: unknown): unknown {
-  if (typeof value !== 'string') return value;
-  try {
-    return JSON.parse(value);
-  } catch {
-    return value;
-  }
-}
-
-/** Reads AGY tool arguments into a record of native values, or null when they are not an object. */
-function readAntigravityToolArgs(rawInput: unknown, source: AntigravityToolArgsSource): AnyRecord | null {
-  let input = readJsonRecord(typeof rawInput === 'string' ? unwrapJsonStringLiteral(rawInput) : rawInput);
-  if (!input) return null;
-  if (source === 'serialized') {
-    input = Object.fromEntries(Object.entries(input).map(([key, value]) => [key, decodeSerializedAntigravityValue(value)]));
-  }
-  return input;
-}
-
-/** A clipped serialized argument cannot provide a copyable command or an exact diff. */
-function readCompleteString(input: AnyRecord, ...keys: string[]): string | undefined {
-  for (const key of keys) {
-    const value = input[key];
-    if (typeof value === 'string') {
-      return value.startsWith('"') && ANTIGRAVITY_CLIPPED_VALUE.test(value) ? undefined : value;
-    }
-  }
-  return undefined;
-}
-
-/** Positive integer argument, serialized or native. */
-function readPositiveInteger(value: unknown): number | undefined {
-  const number = typeof value === 'string' ? Number(value) : value;
-  return typeof number === 'number' && Number.isSafeInteger(number) && number > 0 ? number : undefined;
-}
-
-const ANTIGRAVITY_STEP_STATUS: Record<string, string> = {
-  done: 'completed', completed: 'completed', in_progress: 'in_progress', pending: 'pending',
-};
-
-/** Maps AGY's `ask_question` questions onto the shared question card. */
-function toSharedQuestions(questions: unknown): AnyRecord[] | null {
-  if (!Array.isArray(questions)) return null;
-  const shared = questions.map((entry) => {
-    const question = readObjectRecord(entry);
-    if (typeof question?.question !== 'string') return null;
-    const options = Array.isArray(question.options) ? question.options : [];
-    return {
-      question: question.question,
-      header: '',
-      multiSelect: question.is_multi_select === true,
-      options: options.flatMap((option) => typeof option === 'string' ? [{ label: option, description: '' }] : []),
-    };
-  });
-  return shared.every(Boolean) ? shared as AnyRecord[] : null;
-}
-
-/**
- * Used by the providers module's Antigravity runtime and transcript reader to
- * show AGY tools on the shared chat tool cards. Tools with a matching card
- * are renamed and given the field names that card reads, keeping the native
- * arguments alongside. Other tools keep their native name with decoded
- * arguments, which the client's AGY tool configs render. A required
- * argument that was clipped in a serialized transcript keeps the native row.
- */
-export function normalizeAntigravityToolCall(
-  toolName: string,
-  rawInput: unknown,
-  source: AntigravityToolArgsSource,
-): { toolName: string; toolInput: unknown } {
-  const input = readAntigravityToolArgs(rawInput, source);
-  if (!input) return { toolName, toolInput: rawInput ?? {} };
-  const fallback = { toolName, toolInput: input };
-  const filePath = readCompleteString(input, 'file_path', 'Path', 'AbsolutePath', 'TargetFile', 'path');
-
-  switch (toolName) {
-    case 'run_command': {
-      const command = readCompleteString(input, 'command', 'CommandLine');
-      if (!command) return fallback;
-      const description = readCompleteString(input, 'description', 'toolSummary');
-      return { toolName: 'Bash', toolInput: { ...input, command, ...(description !== undefined && { description }) } };
-    }
-    case 'read_file':
-    case 'view_file': {
-      if (!filePath) return fallback;
-      const start = readPositiveInteger(input.StartLine);
-      const end = readPositiveInteger(input.EndLine);
-      return { toolName: 'Read', toolInput: {
-        ...input, file_path: filePath,
-        ...(start !== undefined && { offset: start }),
-        ...(start !== undefined && end !== undefined && end >= start && { limit: end - start + 1 }),
-      } };
-    }
-    case 'edit_file':
-    case 'replace_file_content': {
-      const oldText = readCompleteString(input, 'old_string', 'Target', 'TargetContent');
-      const newText = readCompleteString(input, 'new_string', 'Replacement', 'ReplacementContent');
-      if (!filePath || oldText === undefined || newText === undefined) return fallback;
-      return { toolName: 'Edit', toolInput: { ...input, file_path: filePath, old_string: oldText, new_string: newText } };
-    }
-    case 'write_file':
-    case 'write_to_file': {
-      const content = readCompleteString(input, 'content', 'Content', 'CodeContent');
-      if (!filePath || content === undefined) return fallback;
-      // A plan written for review reads as the plan, not as a new file.
-      if (readObjectRecord(input.ArtifactMetadata)?.RequestFeedback === true) {
-        return { toolName: 'ExitPlanMode', toolInput: { ...input, file_path: filePath, plan: content } };
-      }
-      // Appended text is only the tail of the file, so it is shown as added lines.
-      if (input.Append === true) {
-        return { toolName: 'Edit', toolInput: { ...input, file_path: filePath, old_string: '', new_string: content } };
-      }
-      return { toolName: 'Write', toolInput: { ...input, file_path: filePath, content } };
-    }
-    case 'search_web': {
-      const query = readCompleteString(input, 'query', 'Query');
-      return query ? { toolName: 'WebSearch', toolInput: { ...input, query } } : fallback;
-    }
-    case 'update_steps': {
-      if (!Array.isArray(input.steps)) return fallback;
-      const todos = input.steps.flatMap((entry) => {
-        const step = readObjectRecord(entry);
-        if (typeof step?.title !== 'string') return [];
-        const status = ANTIGRAVITY_STEP_STATUS[String(step.status)] ?? 'pending';
-        return [{ content: step.title, activeForm: step.title, status }];
-      });
-      // AGY rewrites its plan before nearly every step; the client draws these
-      // as collapsed checklists, so it keeps a name of its own.
-      return { toolName: 'update_steps', toolInput: { ...input, todos } };
-    }
-    case 'ask_question': {
-      const questions = toSharedQuestions(input.questions);
-      return questions ? { toolName: 'AskUserQuestion', toolInput: { ...input, questions } } : fallback;
-    }
-    case 'invoke_subagent': {
-      const prompt = readCompleteString(input, 'Prompt', 'prompt');
-      if (prompt === undefined) return fallback;
-      const role = readCompleteString(input, 'Role');
-      const type = readCompleteString(input, 'TypeName');
-      return { toolName: 'Agent', toolInput: {
-        ...input, prompt, description: role || type || 'Subagent',
-        ...(type && { subagent_type: type }),
-        ...(typeof input.Model === 'string' && input.Model && { model: input.Model }),
-      } };
-    }
-    default:
-      return fallback;
-  }
-}
-
-/**
- * Used by the Antigravity runtime and transcript reader to put an answered
- * `ask_question` on its card. AGY reports answers as `A1: green` lines in
- * question order; each becomes the shared `answers` map keyed by question.
- */
-export function withAntigravityQuestionAnswers(toolInput: unknown, answerText: string): unknown {
-  const input = readObjectRecord(toolInput);
-  const questions = Array.isArray(input?.questions) ? input.questions : null;
-  if (!input || !questions) return toolInput;
-  const answers: Record<string, string> = {};
-  for (const line of answerText.split('\n')) {
-    const match = /^A(\d+): (.*)$/.exec(line.trim());
-    const question = match ? readObjectRecord(questions[Number(match[1]) - 1])?.question : undefined;
-    if (match && typeof question === 'string' && match[2].trim()) answers[question] = match[2].trim();
-  }
-  return Object.keys(answers).length ? { ...input, answers } : toolInput;
-}
-
-/**
- * Used by the Antigravity runtime and transcript reader to turn AGY's tool
- * result text into what the shared cards show. AGY prefixes results with
- * `Created At`/`Completed At` lines and wraps command output in an exit code
- * notice; a failed step or a nonzero exit becomes an error result.
- */
-export function normalizeAntigravityToolResult(
-  toolName: string,
-  rawContent: string,
-  status?: string,
-): { content: string; isError: boolean; imagePath?: string } {
-  let content = rawContent.replace(/\r\n/g, '\n').replace(/^(?:(?:Created|Completed) At: [^\n]*\n)+/, '');
-  let isError = status === 'ERROR' || status === 'CANCELED' || status === 'failed';
-
-  const stepError = /^Encountered error in step execution: ([\s\S]*)$/.exec(content);
-  if (stepError) return { content: stepError[1].trim(), isError: true };
-
-  const background = /^Tool is running as a background task with task id: (\S+)\n(?:Task Description: [^\n]*\n)?(?:Task logs are available at: (\S+))?/.exec(content);
-  if (background) {
-    const taskId = background[1].split('/').pop();
-    const log = background[2]?.replace(/^file:\/\//, '');
-    return { content: `Running in the background as ${taskId}${log ? `\nLog: ${log}` : ''}`, isError: false };
-  }
-
-  // generate_image reports where it saved the picture; the card shows it from there.
-  const image = toolName === 'generate_image' && !isError
-    ? /Generated image is saved at (\S+?)\.?\s*$/.exec(content)?.[1] : undefined;
-  if (image) return { content: content.trimEnd(), isError, imagePath: image };
-
-  const exit = /^Command exited with code (-?\d+)\.\n*(?:Command output:\n)?/.exec(content);
-  if (toolName === 'run_command' && exit) {
-    content = content.slice(exit[0].length);
-    if (exit[1] !== '0') {
-      isError = true;
-      content = `Exit code ${exit[1]}${content ? `\n${content}` : ''}`;
-    }
-  }
-  return { content: content.trimEnd(), isError };
-}
-
-// ---------------------------
 //----------------- ENVIRONMENT UTILITIES ------------
 /**
  * Indicates whether the backend is running in hosted Platform mode rather than
@@ -372,6 +76,49 @@ export function secretsMatch(candidate: unknown, expected: string): boolean {
   const candidateDigest = createHash('sha256').update(candidate).digest();
   const expectedDigest = createHash('sha256').update(expected).digest();
   return timingSafeEqual(candidateDigest, expectedDigest);
+}
+
+// ---------------------------
+//----------------- UPLOAD SIZE LIMIT UTILITIES ------------
+const DEFAULT_UPLOAD_MAX_FILE_SIZE_MEGABYTES = 200;
+
+// The largest megabyte count whose byte count (x 1024 x 1024) is still a safe integer: 8589934591.
+const LARGEST_UPLOAD_MAX_FILE_SIZE_MEGABYTES = Math.floor(Number.MAX_SAFE_INTEGER / (1024 * 1024));
+
+/**
+ * Reads `UPLOAD_MAX_FILE_SIZE_MB`, the per-file cap of the Files panel upload in
+ * whole megabytes (1 MB = 1024 x 1024 bytes). The File Tree module enforces
+ * `megabytes` and logs `warning` at startup; `cloudcli status` prints the same
+ * effective value, so both always agree.
+ *
+ * - Unset or blank: `megabytes` is the 200 MB default and `configuredValue` is null.
+ * - Digits only, from 1 to 8589934591, surrounding whitespace ignored: that number.
+ * - Anything else, e.g. `0`, `1.5`, `1GB` or `"300"` (the `.env` loader keeps
+ *   quotes): the 200 MB default plus a `warning` naming the ignored value.
+ *   `parseInt` is avoided on purpose: it reads "1GB" as 1 and would quietly shrink the cap.
+ */
+export function readUploadMaxFileSizeMegabytes(environment: Record<string, string | undefined>): {
+  megabytes: number;
+  configuredValue: string | null;
+  warning: string | null;
+} {
+  const configuredValue = environment.UPLOAD_MAX_FILE_SIZE_MB?.trim() || null;
+  if (configuredValue === null) {
+    return { megabytes: DEFAULT_UPLOAD_MAX_FILE_SIZE_MEGABYTES, configuredValue, warning: null };
+  }
+
+  const configuredMegabytes = /^\d+$/.test(configuredValue) ? Number(configuredValue) : Number.NaN;
+  if (configuredMegabytes >= 1 && configuredMegabytes <= LARGEST_UPLOAD_MAX_FILE_SIZE_MEGABYTES) {
+    return { megabytes: configuredMegabytes, configuredValue, warning: null };
+  }
+
+  return {
+    megabytes: DEFAULT_UPLOAD_MAX_FILE_SIZE_MEGABYTES,
+    configuredValue,
+    warning: `[WARN] Ignoring UPLOAD_MAX_FILE_SIZE_MB="${configuredValue}": expected a positive whole number `
+      + `of megabytes (digits only, no quotes or units, at most ${LARGEST_UPLOAD_MAX_FILE_SIZE_MEGABYTES}). `
+      + `Using ${DEFAULT_UPLOAD_MAX_FILE_SIZE_MEGABYTES}MB.`,
+  };
 }
 
 // ---------------------------
@@ -1398,12 +1145,17 @@ export function getOpenCodeDatabasePath(): string {
 }
 
 /**
- * Unwraps one complete JSON string literal, preserving all other input.
+ * Decodes an OpenCode text payload that was persisted as a JSON string literal.
  *
- * OpenCode history and session titles may serialize text parts this way.
- * Antigravity transcript arguments use the same encoding. Use this only when
- * the source can contain serialized fields, since literal quotes in raw text
- * can otherwise look like an encoded value.
+ * OpenCode can store the first user prompt (and other text parts) as `"hello"`
+ * instead of `hello`. Used by both the OpenCode session reader (transcript
+ * history) and the OpenCode synchronizer (session titling) so a session name or
+ * message body never surfaces with surrounding quote characters. Only fully
+ * quoted, valid JSON string literals are unwrapped; ordinary prose that merely
+ * happens to start/end with a quote is returned untouched.
+ *
+ * Antigravity transcripts store each tool argument the same way, so the
+ * Antigravity tool-call normalizer reads those arguments through it as well.
  */
 export function unwrapJsonStringLiteral(value: string): string {
   const trimmed = value.trim();
@@ -1417,6 +1169,391 @@ export function unwrapJsonStringLiteral(value: string): string {
   } catch {
     return value;
   }
+}
+
+// ---------------------------
+//----------------- ANTIGRAVITY SESSION STORAGE UTILITIES ------------
+/**
+ * Resolves the folder the Antigravity CLI keeps its conversations in.
+ *
+ * `agy` stores transcripts (`brain/`), conversation databases
+ * (`conversations/`), its conversation index and its prompt history here. The
+ * providers module reads them for history, session sync, usage and activity;
+ * only the fork provider writes, and only to conversations it created. Pass
+ * `homeDirectory` where a caller resolves the home folder itself.
+ */
+export function getAntigravityDataDir(homeDirectory: string = os.homedir()): string {
+  return path.join(homeDirectory, '.gemini', 'antigravity-cli');
+}
+
+/**
+ * Resolves the transcript the Antigravity CLI writes for one conversation.
+ *
+ * Used by the Antigravity history reader, fork provider and runtime, and by the
+ * token-usage service. The id becomes a folder name, so one that could leave
+ * the data folder throws (see `sanitizeLeafDirectoryName`).
+ */
+export function getAntigravityTranscriptPath(providerSessionId: string, homeDirectory?: string): string {
+  return path.join(
+    getAntigravityDataDir(homeDirectory),
+    'brain',
+    sanitizeLeafDirectoryName(providerSessionId, 'Antigravity session id'),
+    '.system_generated',
+    'logs',
+    'transcript.jsonl',
+  );
+}
+
+/** Reads one protobuf varint; `end` is the offset after it. Throws when it is cut off or longer than 64 bits. */
+function readProtobufVarint(payload: Buffer, start: number): { value: bigint; end: number } {
+  let value = 0n;
+  let offset = start;
+  for (let shift = 0n; shift < 70n && offset < payload.length; shift += 7n) {
+    const byte = payload[offset++];
+    if (shift === 63n && byte > 1) {
+      throw new Error('Invalid protobuf varint');
+    }
+    value |= BigInt(byte & 127) << shift;
+    if (!(byte & 128)) {
+      return { value, end: offset };
+    }
+  }
+  throw new Error('Incomplete protobuf varint');
+}
+
+/**
+ * Splits one protobuf message into its fields, without its schema.
+ *
+ * The Antigravity CLI stores conversation steps as protobuf and does not
+ * publish the schema, so its history reader and fork provider address fields
+ * by number. Repeated fields keep their order. Length-delimited and fixed-width
+ * values are views into `payload`, not copies: writing to one changes it.
+ * Truncated messages and unsupported wire types throw instead of guessing
+ * where a field ends. `validateWireType` sees each field's wire type, which the
+ * result no longer tells apart.
+ */
+export function readProtobufFields(
+  payload: Buffer,
+  validateWireType?: (field: number, wire: number) => void,
+): Map<number, Array<bigint | Buffer>> {
+  const fields = new Map<number, Array<bigint | Buffer>>();
+  let offset = 0;
+  const readVarint = (): bigint => {
+    const { value, end } = readProtobufVarint(payload, offset);
+    offset = end;
+    return value;
+  };
+
+  while (offset < payload.length) {
+    const key = readVarint();
+    const field = Number(key >> 3n);
+    const wire = Number(key & 7n);
+    if (field < 1 || field > 0x1fffffff) {
+      throw new Error('Invalid protobuf field');
+    }
+    validateWireType?.(field, wire);
+
+    let value: bigint | Buffer;
+    if (wire === 0) {
+      value = readVarint();
+    } else {
+      const size = wire === 2 ? Number(readVarint()) : wire === 1 ? 8 : wire === 5 ? 4 : -1;
+      if (size < 0 || !Number.isSafeInteger(size) || size > payload.length - offset) {
+        throw new Error('Incomplete or unsupported protobuf field');
+      }
+      value = payload.subarray(offset, offset + size);
+      offset += size;
+    }
+    const values = fields.get(field) ?? [];
+    values.push(value);
+    fields.set(field, values);
+  }
+  return fields;
+}
+
+/**
+ * Reads a packed list of protobuf integers: the bytes `readProtobufFields`
+ * returns for a repeated integer field. Used by the Antigravity fork provider,
+ * and kept here so both share one varint reader. Throws on a cut-off list.
+ */
+export function readPackedProtobufVarints(payload: Buffer): bigint[] {
+  const values: bigint[] = [];
+  let offset = 0;
+  while (offset < payload.length) {
+    const { value, end } = readProtobufVarint(payload, offset);
+    values.push(value);
+    offset = end;
+  }
+  return values;
+}
+
+// ---------------------------
+//----------------- ANTIGRAVITY MESSAGE NORMALIZATION UTILITIES ------------
+/**
+ * Turns Antigravity's token counters into the usage shape the chat shows.
+ *
+ * Used by the Antigravity runtime (live) and the token-usage service (after a
+ * reload). The CLI already counts cached input as input and thinking as output,
+ * so neither is added again. No context window is reported: the CLI does not
+ * state one, and it is not guessed.
+ */
+export function normalizeAntigravityTokenUsage(raw: unknown) {
+  const usage = readObjectRecord(raw);
+  const count = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+  const inputTokens = count(usage?.input_tokens);
+  const outputTokens = count(usage?.output_tokens);
+  return {
+    used: inputTokens + outputTokens,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens: count(usage?.cache_read_tokens),
+    breakdown: { input: inputTokens, output: outputTokens },
+  };
+}
+
+/**
+ * Splits an Antigravity model id such as `gemini-3.8-flash-high` into its model
+ * family and thinking level; null when the id ends in no level.
+ *
+ * Used by the Antigravity model catalog and ACP client. A match only says the
+ * id looks like a variant: callers still check that the family is offered.
+ */
+export function parseAntigravityModelVariant(model: string): { family: string; level: string } | null {
+  const match = /^(.+)-(low|medium|high|xhigh|max)$/.exec(model);
+  return match ? { family: match[1], level: match[2] } : null;
+}
+
+/**
+ * Where AGY tool arguments come from. `native` values keep their JSON types
+ * (ACP and stream-json events, `transcript_full.jsonl`); `serialized` values are
+ * each written as their own JSON literal (`transcript.jsonl`: `"Overwrite": "true"`).
+ */
+type AntigravityToolArgsSource = 'native' | 'serialized';
+
+const ANTIGRAVITY_CLIPPED_VALUE = /<truncated \d+ bytes>/;
+
+/** Decodes one serialized argument; a clipped or plain value stays a string. */
+function decodeSerializedAntigravityValue(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
+/** Reads AGY tool arguments into a record of native values, or null when they are not an object. */
+function readAntigravityToolArgs(rawInput: unknown, source: AntigravityToolArgsSource): AnyRecord | null {
+  let input = readJsonRecord(typeof rawInput === 'string' ? unwrapJsonStringLiteral(rawInput) : rawInput);
+  if (!input) return null;
+  if (source === 'serialized') {
+    input = Object.fromEntries(Object.entries(input).map(([key, value]) => [key, decodeSerializedAntigravityValue(value)]));
+  }
+  return input;
+}
+
+/** A clipped serialized argument cannot provide a copyable command or an exact diff. */
+function readCompleteString(input: AnyRecord, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const value = input[key];
+    if (typeof value === 'string') {
+      return value.startsWith('"') && ANTIGRAVITY_CLIPPED_VALUE.test(value) ? undefined : value;
+    }
+  }
+  return undefined;
+}
+
+/** Positive integer argument, serialized or native. */
+function readPositiveInteger(value: unknown): number | undefined {
+  const number = typeof value === 'string' ? Number(value) : value;
+  return typeof number === 'number' && Number.isSafeInteger(number) && number > 0 ? number : undefined;
+}
+
+const ANTIGRAVITY_STEP_STATUS: Record<string, string> = {
+  done: 'completed', completed: 'completed', in_progress: 'in_progress', pending: 'pending',
+};
+
+/** Maps AGY's `ask_question` questions onto the shared question card. */
+function toSharedQuestions(questions: unknown): AnyRecord[] | null {
+  if (!Array.isArray(questions)) return null;
+  const shared = questions.map((entry) => {
+    const question = readObjectRecord(entry);
+    if (typeof question?.question !== 'string') return null;
+    const options = Array.isArray(question.options) ? question.options : [];
+    return {
+      question: question.question,
+      header: '',
+      multiSelect: question.is_multi_select === true,
+      options: options.flatMap((option) => typeof option === 'string' ? [{ label: option, description: '' }] : []),
+    };
+  });
+  return shared.every(Boolean) ? shared as AnyRecord[] : null;
+}
+
+/**
+ * Used by the providers module's Antigravity runtime and transcript reader to
+ * show AGY tools on the shared chat tool cards. Tools with a matching card
+ * are renamed and given the field names that card reads, keeping the native
+ * arguments alongside. Other tools keep their native name with decoded
+ * arguments, which the client's AGY tool configs render. A required
+ * argument that was clipped in a serialized transcript keeps the native row.
+ */
+export function normalizeAntigravityToolCall(
+  toolName: string,
+  rawInput: unknown,
+  source: AntigravityToolArgsSource,
+): { toolName: string; toolInput: unknown } {
+  const input = readAntigravityToolArgs(rawInput, source);
+  if (!input) return { toolName, toolInput: rawInput ?? {} };
+  const fallback = { toolName, toolInput: input };
+  const filePath = readCompleteString(input, 'file_path', 'Path', 'AbsolutePath', 'TargetFile', 'path');
+
+  switch (toolName) {
+    case 'run_command': {
+      const command = readCompleteString(input, 'command', 'CommandLine');
+      if (!command) return fallback;
+      const description = readCompleteString(input, 'description', 'toolSummary');
+      return { toolName: 'Bash', toolInput: { ...input, command, ...(description !== undefined && { description }) } };
+    }
+    case 'read_file':
+    case 'view_file': {
+      if (!filePath) return fallback;
+      const start = readPositiveInteger(input.StartLine);
+      const end = readPositiveInteger(input.EndLine);
+      return { toolName: 'Read', toolInput: {
+        ...input, file_path: filePath,
+        ...(start !== undefined && { offset: start }),
+        ...(start !== undefined && end !== undefined && end >= start && { limit: end - start + 1 }),
+      } };
+    }
+    case 'edit_file':
+    case 'replace_file_content': {
+      const oldText = readCompleteString(input, 'old_string', 'Target', 'TargetContent');
+      const newText = readCompleteString(input, 'new_string', 'Replacement', 'ReplacementContent');
+      if (!filePath || oldText === undefined || newText === undefined) return fallback;
+      return { toolName: 'Edit', toolInput: { ...input, file_path: filePath, old_string: oldText, new_string: newText } };
+    }
+    case 'write_file':
+    case 'write_to_file': {
+      const content = readCompleteString(input, 'content', 'Content', 'CodeContent');
+      if (!filePath || content === undefined) return fallback;
+      // A plan written for review reads as the plan, not as a new file.
+      if (readObjectRecord(input.ArtifactMetadata)?.RequestFeedback === true) {
+        return { toolName: 'ExitPlanMode', toolInput: { ...input, file_path: filePath, plan: content } };
+      }
+      // Appended text is only the tail of the file, so it is shown as added lines.
+      if (input.Append === true) {
+        return { toolName: 'Edit', toolInput: { ...input, file_path: filePath, old_string: '', new_string: content } };
+      }
+      return { toolName: 'Write', toolInput: { ...input, file_path: filePath, content } };
+    }
+    case 'search_web': {
+      const query = readCompleteString(input, 'query', 'Query');
+      return query ? { toolName: 'WebSearch', toolInput: { ...input, query } } : fallback;
+    }
+    case 'update_steps': {
+      if (!Array.isArray(input.steps)) return fallback;
+      const todos = input.steps.flatMap((entry) => {
+        const step = readObjectRecord(entry);
+        if (typeof step?.title !== 'string') return [];
+        const status = ANTIGRAVITY_STEP_STATUS[String(step.status)] ?? 'pending';
+        return [{ content: step.title, activeForm: step.title, status }];
+      });
+      // AGY rewrites its plan before nearly every step; the client draws these
+      // as collapsed checklists, so it keeps a name of its own.
+      return { toolName: 'update_steps', toolInput: { ...input, todos } };
+    }
+    case 'ask_question': {
+      const questions = toSharedQuestions(input.questions);
+      return questions ? { toolName: 'AskUserQuestion', toolInput: { ...input, questions } } : fallback;
+    }
+    case 'invoke_subagent': {
+      const prompt = readCompleteString(input, 'Prompt', 'prompt');
+      if (prompt === undefined) return fallback;
+      const role = readCompleteString(input, 'Role');
+      const type = readCompleteString(input, 'TypeName');
+      return { toolName: 'Agent', toolInput: {
+        ...input, prompt, description: role || type || 'Subagent',
+        ...(type && { subagent_type: type }),
+        ...(typeof input.Model === 'string' && input.Model && { model: input.Model }),
+      } };
+    }
+    default:
+      return fallback;
+  }
+}
+
+/**
+ * Used by the Antigravity runtime and transcript reader to put an answered
+ * `ask_question` on its card. AGY reports answers as `A1: green` lines in
+ * question order; each becomes the shared `answers` map keyed by question.
+ */
+export function withAntigravityQuestionAnswers(toolInput: unknown, answerText: string): unknown {
+  const input = readObjectRecord(toolInput);
+  const questions = Array.isArray(input?.questions) ? input.questions : null;
+  if (!input || !questions) return toolInput;
+  const answers: Record<string, string> = {};
+  for (const line of answerText.split('\n')) {
+    const match = /^A(\d+): (.*)$/.exec(line.trim());
+    const question = match ? readObjectRecord(questions[Number(match[1]) - 1])?.question : undefined;
+    if (match && typeof question === 'string' && match[2].trim()) answers[question] = match[2].trim();
+  }
+  return Object.keys(answers).length ? { ...input, answers } : toolInput;
+}
+
+/**
+ * Used by the Antigravity runtime and transcript reader to turn AGY's tool
+ * result text into what the shared cards show. AGY prefixes results with
+ * `Created At`/`Completed At` lines and wraps command output in an exit code
+ * notice; a failed step or a nonzero exit becomes an error result.
+ */
+export function normalizeAntigravityToolResult(
+  toolName: string,
+  rawContent: string,
+  status?: string,
+): { content: string; isError: boolean; imagePath?: string } {
+  let content = rawContent.replace(/\r\n/g, '\n').replace(/^(?:(?:Created|Completed) At: [^\n]*\n)+/, '');
+  let isError = status === 'ERROR' || status === 'CANCELED' || status === 'failed';
+
+  const stepError = /^Encountered error in step execution: ([\s\S]*)$/.exec(content);
+  if (stepError) return { content: stepError[1].trim(), isError: true };
+
+  const background = /^Tool is running as a background task with task id: (\S+)\n(?:Task Description: [^\n]*\n)?(?:Task logs are available at: (\S+))?/.exec(content);
+  if (background) {
+    const taskId = background[1].split('/').pop();
+    const log = background[2]?.replace(/^file:\/\//, '');
+    return { content: `Running in the background as ${taskId}${log ? `\nLog: ${log}` : ''}`, isError: false };
+  }
+
+  // generate_image reports where it saved the picture; the card shows it from there.
+  const image = toolName === 'generate_image' && !isError
+    ? /Generated image is saved at (\S+?)\.?\s*$/.exec(content)?.[1] : undefined;
+  if (image) return { content: content.trimEnd(), isError, imagePath: image };
+
+  const exit = /^Command exited with code (-?\d+)\.\n*(?:Command output:\n)?/.exec(content);
+  if (toolName === 'run_command' && exit) {
+    content = content.slice(exit[0].length);
+    if (exit[1] !== '0') {
+      isError = true;
+      content = `Exit code ${exit[1]}${content ? `\n${content}` : ''}`;
+    }
+  }
+  return { content: content.trimEnd(), isError };
+}
+
+/**
+ * Removes what the Antigravity CLI adds around a prompt in its transcripts: the
+ * metadata and settings blocks, and the wrapper around the user's own words.
+ *
+ * Used by the Antigravity history reader and session synchronizer, so a message
+ * and the session title made from it read the same. Not an HTML sanitizer.
+ */
+export function stripAntigravityTags(content: string): string {
+  return content
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, '')
+    .replace(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/g, '$1')
+    .trim();
 }
 
 // ---------------------------
@@ -1525,11 +1662,11 @@ export function sanitizeLeafDirectoryName(inputName: string, label = 'directory 
  * Recursively discovers files that match one extension, with optional incremental filtering.
  *
  * Provider synchronizers call this to find transcript artifacts under provider
- * home directories. Pass `lastScanAt` to include only files modified after the
+ * home directories. Pass `lastScanAt` to include only files created after the
  * previous scan, or pass `null` to perform a full rescan. Missing directories
  * are treated as empty because not every provider exists on every machine.
  */
-export async function findFilesRecursivelyModifiedAfter(
+export async function findFilesRecursivelyCreatedAfter(
   rootDir: string,
   extension: string,
   lastScanAt: Date | null,
@@ -1541,7 +1678,7 @@ export async function findFilesRecursivelyModifiedAfter(
       const fullPath = path.join(rootDir, entry.name);
 
       if (entry.isDirectory()) {
-        await findFilesRecursivelyModifiedAfter(fullPath, extension, lastScanAt, fileList);
+        await findFilesRecursivelyCreatedAfter(fullPath, extension, lastScanAt, fileList);
         continue;
       }
 
@@ -1554,17 +1691,13 @@ export async function findFilesRecursivelyModifiedAfter(
         continue;
       }
 
-      try {
-        const fileStat = await stat(fullPath);
-        if (fileStat.mtime > lastScanAt) fileList.push(fullPath);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      const fileStat = await stat(fullPath);
+      if (fileStat.birthtime > lastScanAt) {
+        fileList.push(fullPath);
       }
     }
-  } catch (error) {
-    // A disappeared provider directory is empty; unexpected errors must not
-    // advance the caller's durable scan cursor over unprocessed transcripts.
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  } catch {
+    // Missing provider folders are expected in first-run or partial setups.
   }
 
   return fileList;
@@ -1594,6 +1727,60 @@ export async function readFileTimestamps(
 // ---------------------------
 //----------------- SESSION SYNCHRONIZER JSONL PARSING HELPERS ------------
 /**
+ * Yields the lines of a newline-delimited stream, such as a JSONL transcript.
+ *
+ * Lines end at `\n` (or `\r\n`) and nowhere else. `node:readline` also ends a
+ * line at U+2028 and U+2029, which are legal unescaped inside a JSON string and
+ * arrive in pasted text. A row holding one was cut in two there, neither half
+ * parsed, and the row was dropped: the message vanished from the transcript.
+ *
+ * Read errors (a missing file, for one) are thrown from the loop, as readline
+ * threw them. Leaving the loop early closes the stream. A last line without a
+ * newline is still yielded; blank lines are yielded as empty strings.
+ *
+ * Used by every reader of provider transcript files: the session synchronizer
+ * helpers below, the Claude and Codex history readers, and conversation search.
+ */
+export async function* readNewlineDelimitedLines(input: AsyncIterable<Buffer | string>): AsyncGenerator<string> {
+  const decoder = new StringDecoder('utf8');
+  // The pieces of the row being read, one per chunk it has arrived in so far.
+  // They are joined once, when the row ends: adding each chunk to one growing
+  // string and searching that made a row of several megabytes be copied again
+  // for every chunk, which is quadratic in the size of the row.
+  let fragments: string[] = [];
+
+  const takeLine = (lastPiece: string): string => {
+    const line = fragments.length === 0 ? lastPiece : fragments.join('') + lastPiece;
+    fragments = [];
+    // Looked for on the whole line: the `\r` of a `\r\n` can end one chunk
+    // and the `\n` start the next.
+    return line.endsWith('\r') ? line.slice(0, -1) : line;
+  };
+
+  for await (const chunk of input) {
+    const text = typeof chunk === 'string' ? chunk : decoder.write(chunk);
+
+    let lineStart = 0;
+    let lineEnd = text.indexOf('\n');
+    while (lineEnd !== -1) {
+      yield takeLine(text.slice(lineStart, lineEnd));
+      lineStart = lineEnd + 1;
+      lineEnd = text.indexOf('\n', lineStart);
+    }
+    if (lineStart < text.length) {
+      fragments.push(lineStart === 0 ? text : text.slice(lineStart));
+    }
+  }
+
+  // A last line needs no newline, but nothing at all after the last newline
+  // is not a line.
+  const tail = decoder.end();
+  if (fragments.length > 0 || tail.length > 0) {
+    yield takeLine(tail);
+  }
+}
+
+/**
  * Builds a first-seen key/value lookup map from a JSONL file.
  *
  * Use this for provider index files where session id -> display name metadata
@@ -1608,10 +1795,7 @@ export async function buildLookupMap(
   const lookup = new Map<string, string>();
 
   try {
-    const fileStream = fs.createReadStream(filePath);
-    const lineReader = readline.createInterface({ input: fileStream, crlfDelay: Infinity });
-
-    for await (const line of lineReader) {
+    for await (const line of readNewlineDelimitedLines(fs.createReadStream(filePath))) {
       const trimmed = line.trim();
       if (!trimmed) {
         continue;
@@ -1652,10 +1836,9 @@ export async function extractFirstValidJsonlData<T>(
   extractor: (parsedJson: unknown) => T | null | undefined
 ): Promise<T | null> {
   const fileStream = fs.createReadStream(filePath);
-  const lineReader = readline.createInterface({ input: fileStream, crlfDelay: Infinity });
 
   try {
-    for await (const line of lineReader) {
+    for await (const line of readNewlineDelimitedLines(fileStream)) {
       const trimmed = line.trim();
       if (!trimmed) {
         continue;
@@ -1680,7 +1863,6 @@ export async function extractFirstValidJsonlData<T>(
   } finally {
     // Close on every exit (match, no match, or stream error) so a malformed
     // artifact cannot leak the file descriptor across repeated watcher scans.
-    lineReader.close();
     fileStream.close();
   }
 
@@ -1707,6 +1889,25 @@ export function isClaudeNonTurnMessageRow(row: AnyRecord): boolean {
 }
 
 // ---------------------------
+//----------------- CLI PATH SETTING UTILITIES ------------
+/**
+ * Drops one pair of quotes around a configured CLI path, and the spaces around
+ * it. Not every env file reader removes them, so `CLAUDE_CLI_PATH` and
+ * `AGY_CLI_PATH` may arrive as `"/opt/my tools/claude"`. Used by the Claude CLI
+ * path resolver and the Antigravity CLI resolver.
+ */
+export function stripWrappingQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+// ---------------------------
 //----------------- CLI PROMPT ARGUMENT UTILITIES ------------
 /**
  * Makes a prompt safe to pass as one CLI argument to `.cmd`-shimmed tools on
@@ -1725,189 +1926,6 @@ export function flattenPromptForWindowsShell(prompt: string): string {
     return prompt;
   }
   return prompt.replace(/\s*\r?\n\s*/g, ' ').trim();
-}
-
-// ---------------------------
-//----------------- PROVIDER CLI ENVIRONMENT UTILITIES ------------
-/**
- * Resolves an operator-configured provider executable without invoking a
- * shell. Antigravity auth, model discovery, runtime, and Websocket shell adapters share this
- * so every provider subprocess uses the same executable override. Matching
- * outer quotes are removed to support values copied from shell-style env files.
- */
-export function resolveConfiguredCliExecutable(
-  configuredPath: string | undefined,
-  defaultCommand: string,
-): string {
-  const trimmedPath = configuredPath?.trim();
-  if (!trimmedPath) {
-    return defaultCommand;
-  }
-
-  const quote = trimmedPath[0];
-  if (
-    trimmedPath.length >= 2
-    && (quote === '"' || quote === "'")
-    && trimmedPath.at(-1) === quote
-  ) {
-    return trimmedPath.slice(1, -1).trim() || defaultCommand;
-  }
-
-  return trimmedPath;
-}
-
-function readEnvValue(env: NodeJS.ProcessEnv, key: string): string | undefined {
-  const resolvedKey = Object.keys(env).find((envKey) => envKey.toLowerCase() === key.toLowerCase());
-  return resolvedKey ? env[resolvedKey] : undefined;
-}
-
-function getPathEnvKey(env: NodeJS.ProcessEnv): string {
-  if (os.platform() !== 'win32') return 'PATH';
-  return Object.keys(env).find((key) => key.toLowerCase() === 'path') || 'PATH';
-}
-
-function uniquePathEntries(entries: string[]): string[] {
-  const seen = new Set<string>();
-  return entries.filter((entry) => {
-    const normalized = os.platform() === 'win32' ? entry.toLowerCase() : entry;
-    if (!entry || seen.has(normalized)) {
-      return false;
-    }
-
-    seen.add(normalized);
-    return true;
-  });
-}
-
-function getUserExecutablePathCandidates(env: NodeJS.ProcessEnv): string[] {
-  const home = os.homedir();
-  const npmPrefix = readEnvValue(env, 'npm_config_prefix');
-  const appData = readEnvValue(env, 'APPDATA');
-
-  return [
-    os.platform() === 'win32' && npmPrefix ? npmPrefix : '',
-    npmPrefix ? path.join(npmPrefix, 'bin') : '',
-    appData ? path.join(appData, 'npm') : '',
-    os.platform() === 'win32' ? path.join(home, 'AppData', 'Roaming', 'npm') : '',
-    path.join(home, '.local', 'bin'),
-    path.join(home, '.npm-global', 'bin'),
-    path.join(home, '.bun', 'bin'),
-    path.join(home, '.cargo', 'bin'),
-    path.join(home, 'go', 'bin'),
-  ];
-}
-
-/**
- * Builds the subprocess environment used by provider CLI adapters.
- *
- * Antigravity's runtime, auth probe, model discovery, and AGY Shell launches use this helper so
- * user-level executable directories remain discoverable when CloudCLI starts
- * outside an interactive login shell. Existing variables and PATH ordering
- * are preserved after the deduplicated user-directory prefix.
- */
-export function buildProviderCliEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const nextEnv = { ...env };
-  const pathKey = getPathEnvKey(nextEnv);
-  const currentPath = nextEnv[pathKey] || '';
-  const pathEntries = currentPath.split(path.delimiter).filter(Boolean);
-
-  nextEnv[pathKey] = uniquePathEntries([
-    ...getUserExecutablePathCandidates(nextEnv),
-    ...pathEntries,
-  ]).join(path.delimiter);
-
-  return nextEnv;
-}
-
-/**
- * Runs a short-lived provider CLI probe without blocking the Node.js event loop.
- *
- * The Antigravity auth and model adapters use this for installation,
- * authentication, and model discovery checks. Failures are returned as data so
- * those adapters can expose their normal fallback status instead of throwing.
- */
-export function runProviderCliCommand(
-  command: string,
-  args: string[],
-  options: { env?: NodeJS.ProcessEnv; timeoutMs?: number; cwd?: string } = {},
-): Promise<{
-  exitCode: number | null;
-  signal: NodeJS.Signals | null;
-  stdout: string;
-  stderr: string;
-  error: Error | null;
-}> {
-  return new Promise((resolve) => {
-    let stdout = '';
-    let stderr = '';
-    let settled = false;
-    let deadline: NodeJS.Timeout | undefined;
-    let escalation: NodeJS.Timeout | undefined;
-    let timedOut = false;
-
-    const child = crossSpawn(command, args, {
-      cwd: options.cwd,
-      env: options.env ?? buildProviderCliEnv(),
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-
-    const finish = (
-      exitCode: number | null,
-      signal: NodeJS.Signals | null,
-      error: Error | null,
-    ) => {
-      if (settled) {
-        return;
-      }
-
-      settled = true;
-      clearTimeout(deadline);
-      clearTimeout(escalation);
-      resolve({ exitCode: timedOut ? null : exitCode, signal, stdout, stderr,
-        error: timedOut ? Object.assign(new Error(`CLI probe timed out after ${options.timeoutMs}ms`), { code: 'ETIMEDOUT' }) : error });
-    };
-
-    if (options.timeoutMs !== undefined) {
-      deadline = setTimeout(() => {
-        timedOut = true;
-        child.kill('SIGTERM');
-        escalation = setTimeout(() => {
-          child.kill('SIGKILL');
-          // Inherited pipes must not extend the request's bounded deadline.
-          child.stdout?.destroy();
-          child.stderr?.destroy();
-          finish(null, 'SIGKILL', null);
-        }, 250);
-      }, options.timeoutMs);
-    }
-    child.stdout?.setEncoding('utf8');
-    child.stdout?.on('data', (chunk: string) => {
-      stdout += chunk;
-    });
-    child.stderr?.setEncoding('utf8');
-    child.stderr?.on('data', (chunk: string) => {
-      stderr += chunk;
-    });
-    child.once('error', (error) => finish(null, null, error));
-    child.once('close', (exitCode, signal) => finish(exitCode, signal, null));
-  });
-}
-
-// ---------------------------
-//----------------- ANTIGRAVITY TRANSCRIPT UTILITIES ------------
-/**
- * Removes Antigravity metadata and settings blocks, unwraps user requests,
- * and trims the visible text. The Providers session reader and synchronizer
- * share this so transcript content and generated session titles stay aligned.
- * This is text normalization for AGY transcripts, not an HTML sanitizer.
- */
-export function stripAntigravityTags(content: string): string {
-  return content
-    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
-    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, '')
-    .replace(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/g, '$1')
-    .trim();
 }
 
 // ---------------------------
@@ -1986,8 +2004,7 @@ export const terminalTextStyles = {
  * `major.minor.patch` token with any `-prerelease` or `+build` suffix, or null
  * when the text has none.
  */
-/** Auth adapters and synchronous installation probes share CLI version parsing. */
-export function parseCliVersion(output: string): string | null {
+function parseCliVersion(output: string): string | null {
   const match = stripAnsiSequences(output).match(/\d+\.\d+\.\d+(?:[-+][0-9A-Za-z][0-9A-Za-z.+-]*)?/);
   return match ? match[0] : null;
 }
@@ -2006,16 +2023,12 @@ export function parseCliVersion(output: string): string | null {
  * way, and the 5 s timeout bounds the wait. Used by every provider's auth
  * status (`installed` and `installedVersion`) and by the providers module's
  * CLI update service (the version before and after an update).
- * Providers with normalized executable search paths may pass that environment
- * as the third argument so installation and runtime resolve the same binary.
  */
-export function probeCliVersion(command: string, args: string[] = ['--version'], env?: NodeJS.ProcessEnv): CliVersionProbe {
-  const result = crossSpawn.sync(command, args, {
-    env,
+export function probeCliVersion(command: string, args: string[] = ['--version']): CliVersionProbe {
+  const result = spawn.sync(command, args, {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
     timeout: 5000,
-    killSignal: 'SIGKILL',
     windowsHide: true,
   });
 
@@ -2109,35 +2122,6 @@ export function findApplicationRoot(startDirectory: string): string {
 }
 
 // ---------------------------
-//----------------- LINUX NATIVE SESSION LOCKS ------------
-/**
- * Providers' native CLI liveness readers use this device/inode key to match a
- * stat result to Linux /proc/locks. Bigints preserve inode precision, including
- * extended major and minor device numbers; this is only a Linux lock identity.
- */
-export function getLinuxFileLockIdentity(device: bigint, inode: bigint): string {
-  const major = ((device >> 8n) & 0xfffn) | ((device >> 32n) & 0xfffff000n);
-  const minor = (device & 0xffn) | ((device >> 12n) & 0xffffff00n);
-  return `${major.toString(16)}:${minor.toString(16)}:${inode}`;
-}
-
-/**
- * Providers' native activity readers use only granted exclusive whole-file
- * flock owners as process evidence. Queued requests, POSIX SQLite locks, shared
- * locks and invalid PIDs are excluded. Keys match getLinuxFileLockIdentity.
- */
-export function parseLinuxExclusiveFileLocks(contents: string): Map<string, number> {
-  const holders = new Map<string, number>();
-  for (const line of contents.split('\n')) {
-    const match = /^\d+:\s+FLOCK\s+ADVISORY\s+WRITE\s+(\d+)\s+([\da-f]+):([\da-f]+):(\d+)\s+0\s+EOF\s*$/i.exec(line);
-    if (!match || Number(match[1]) <= 0) continue;
-    const key = `${BigInt(`0x${match[2]}`).toString(16)}:${BigInt(`0x${match[3]}`).toString(16)}:${match[4]}`;
-    holders.set(key, Number(match[1]));
-  }
-  return holders;
-}
-
-// ---------------------------
 //----------------- SIDE-QUESTION ID VALIDATION ------------
 /**
  * Shape a `chat.side_question` side-question id must satisfy end to end: the websocket
@@ -2159,7 +2143,8 @@ export const SIDE_QUESTION_ID_PATTERN = /^[A-Za-z0-9_-]{1,100}$/;
  * space, so the seam is a blank line, i.e. a paragraph break.
  *
  * Sent only between two pieces, never before the first one, so it cannot
- * open an answer. Used by the Claude, Codex and opencode side-question code.
+ * open an answer. Used by the Claude, Codex, opencode and Antigravity
+ * side-question code.
  */
 export const SIDE_QUESTION_ANSWER_SEPARATOR = '\n\n';
 

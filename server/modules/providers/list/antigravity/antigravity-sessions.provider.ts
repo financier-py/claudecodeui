@@ -1,6 +1,5 @@
-import os from 'node:os';
-import path from 'node:path';
 import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 
 import Database from 'better-sqlite3';
 
@@ -8,16 +7,19 @@ import { sessionsDb } from '@/modules/database/index.js';
 import { AntigravityForkProvider } from '@/modules/providers/list/antigravity/antigravity-fork.provider.js';
 import type { FetchHistoryOptions, FetchHistoryResult, IProviderSessions, NormalizedMessage } from '@/shared/index.js';
 import {
-  createNormalizedMessage,
   AppError,
+  createNormalizedMessage,
+  generateMessageId,
+  getAntigravityDataDir,
+  getAntigravityTranscriptPath,
   normalizeAntigravityToolCall,
   normalizeAntigravityToolResult,
+  normalizeProviderTimestamp,
   parseFilesInputTag,
   parseImagesInputTag,
-  readProtobufFields,
-  generateMessageId,
   readObjectRecord,
   readOptionalString,
+  readProtobufFields,
   sanitizeLeafDirectoryName,
   sliceTailPage,
   stripAntigravityTags,
@@ -37,7 +39,7 @@ type PendingAntigravityTool = {
 function resolveAntigravityConversationDbPath(providerSessionId: string | null): string | null {
   if (!providerSessionId) return null;
   const safeSessionId = sanitizeLeafDirectoryName(providerSessionId, 'Antigravity session id');
-  return path.join(os.homedir(), '.gemini', 'antigravity-cli', 'conversations', `${safeSessionId}.db`);
+  return path.join(getAntigravityDataDir(), 'conversations', `${safeSessionId}.db`);
 }
 
 /** Reads one length-delimited protobuf field without depending on AGY's private schema. */
@@ -118,31 +120,6 @@ function readTrailingAntigravityError(
   }
 }
 
-/** Resolves AGY's standard transcript location when an app-created DB row has not been synchronized yet. */
-function resolveAntigravityTranscriptPath(options: FetchHistoryOptions): string | null {
-  const indexedPath = readOptionalString(options.transcriptPath) ?? readOptionalString(options.jsonlPath);
-  if (indexedPath) {
-    return indexedPath;
-  }
-
-  const providerSessionId = readOptionalString(options.providerSessionId);
-  if (!providerSessionId) {
-    return null;
-  }
-
-  const safeSessionId = sanitizeLeafDirectoryName(providerSessionId, 'Antigravity session id');
-  return path.join(
-    os.homedir(),
-    '.gemini',
-    'antigravity-cli',
-    'brain',
-    safeSessionId,
-    '.system_generated',
-    'logs',
-    'transcript.jsonl',
-  );
-}
-
 /**
  * AGY writes `transcript_full.jsonl` beside `transcript.jsonl` with the same
  * steps, unclipped and with native argument values. Read it when present; the
@@ -160,17 +137,6 @@ async function readAntigravityTranscript(
     text: await readFile(transcriptPath, 'utf8'),
     source: path.basename(transcriptPath) === 'transcript_full.jsonl' ? 'native' : 'serialized',
   };
-}
-
-/** Converts a provider timestamp into the normalized ISO representation. */
-function parseAntigravityTimestamp(value: unknown): string | undefined {
-  const raw = readOptionalString(value);
-  if (!raw) {
-    return undefined;
-  }
-
-  const date = new Date(raw);
-  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }
 
 /**
@@ -225,7 +191,7 @@ function normalizeAntigravityHistoryStep(
   const model = readOptionalString(raw.model);
   const stepIndex = raw.step_index;
   const baseId = `${sessionId || 'antigravity'}-${typeof stepIndex === 'number' ? stepIndex : generateMessageId('antigravity')}`;
-  const timestamp = parseAntigravityTimestamp(raw.created_at);
+  const timestamp = normalizeProviderTimestamp(raw.created_at);
 
   if (stepSource === 'USER_EXPLICIT' && type === 'USER_INPUT' && content?.trim()) {
     // A call still waiting here was denied or interrupted; it never gets a result,
@@ -450,7 +416,11 @@ export class AntigravitySessionsProvider implements IProviderSessions {
     const { limit = null, offset = 0 } = options;
     const normalizedOffset = Math.max(0, offset);
     const normalizedLimit = limit === null ? null : Math.max(0, limit);
-    const transcriptPath = resolveAntigravityTranscriptPath(options);
+    const providerSessionId = readOptionalString(options.providerSessionId) ?? null;
+    // Before the first sync the row has no transcript path yet; the CLI's own location is known from the id.
+    const transcriptPath = options.transcriptPath
+      ?? sessionsDb.getSessionById(sessionId)?.jsonl_path
+      ?? (providerSessionId ? getAntigravityTranscriptPath(providerSessionId) : null);
     if (!transcriptPath) {
       return {
         messages: [],
@@ -492,7 +462,7 @@ export class AntigravitySessionsProvider implements IProviderSessions {
             const restored = restoreTruncatedAssistantContent(
               raw.content,
               raw.step_index,
-              readOptionalString(options.providerSessionId) ?? null,
+              providerSessionId,
             );
             if (restored !== null) raw.content = restored;
           }
@@ -510,10 +480,7 @@ export class AntigravitySessionsProvider implements IProviderSessions {
       // Native terminal errors remain available even when no transcript can be read.
     }
 
-    const trailingError = readTrailingAntigravityError(
-      readOptionalString(options.providerSessionId) ?? null,
-      lastTranscriptStepIndex,
-    );
+    const trailingError = readTrailingAntigravityError(providerSessionId, lastTranscriptStepIndex);
     if (trailingError) {
       normalized.push(createNormalizedMessage({
         id: `${sessionId}-${trailingError.stepIndex}`,

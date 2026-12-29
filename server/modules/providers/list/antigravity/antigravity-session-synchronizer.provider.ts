@@ -1,6 +1,5 @@
-import os from 'node:os';
+import { access, readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { access, readFile, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
 import Database from 'better-sqlite3';
@@ -9,8 +8,10 @@ import { sessionsDb } from '@/modules/database/index.js';
 import { antigravityRunBindings } from '@/modules/providers/services/antigravity-run-bindings.service.js';
 import type { IProviderSessionSynchronizer } from '@/shared/index.js';
 import {
-  findFilesRecursivelyModifiedAfter,
+  findFilesRecursivelyCreatedAfter,
+  getAntigravityDataDir,
   normalizeSessionName,
+  readFileTimestamps,
   readObjectRecord,
   readOptionalString,
   stripAntigravityTags,
@@ -70,10 +71,10 @@ function readWorkspacePath(value: unknown): string | undefined {
 
 /** Providers registry and session watcher use this to index Antigravity transcript metadata. */
 export class AntigravitySessionSynchronizer implements IProviderSessionSynchronizer {
-  private readonly brainDir = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
-  private readonly summariesPath = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'conversation_summaries.db');
-  private readonly historyPath = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'history.jsonl');
-  private readonly annotationsDir = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'annotations');
+  private readonly brainDir = path.join(getAntigravityDataDir(), 'brain');
+  private readonly summariesPath = path.join(getAntigravityDataDir(), 'conversation_summaries.db');
+  private readonly historyPath = path.join(getAntigravityDataDir(), 'history.jsonl');
+  private readonly annotationsDir = path.join(getAntigravityDataDir(), 'annotations');
   private readonly deferredFiles = new Set<string>();
   private hasCompletedStartupScan = false;
 
@@ -82,7 +83,7 @@ export class AntigravitySessionSynchronizer implements IProviderSessionSynchroni
     const files = new Set([
       ...this.deferredFiles,
       // Reconstruct deferred work after restart before honoring the durable cursor.
-      ...await findFilesRecursivelyModifiedAfter(this.brainDir, 'transcript.jsonl', this.hasCompletedStartupScan ? since ?? null : null),
+      ...await findFilesRecursivelyCreatedAfter(this.brainDir, 'transcript.jsonl', this.hasCompletedStartupScan ? since ?? null : null),
     ]);
     if (files.size === 0) {
       this.hasCompletedStartupScan = true;
@@ -109,7 +110,6 @@ export class AntigravitySessionSynchronizer implements IProviderSessionSynchroni
     history: Map<string, { projectPath?: string; sessionName?: string }>,
     workspaces?: ReadonlyMap<string, string>,
   ): Promise<string | null> {
-    if (path.basename(filePath) !== 'transcript.jsonl') return null;
     const parsed = await this.processTranscriptFile(filePath, history, workspaces);
     if (!parsed) return null;
     const existing = sessionsDb.getSessionByProviderSessionId(parsed.sessionId)
@@ -122,14 +122,10 @@ export class AntigravitySessionSynchronizer implements IProviderSessionSynchroni
       this.deferredFiles.add(filePath);
       return null;
     }
-    let timestamps: { createdAt: string; updatedAt: string };
-    try {
-      const current = await stat(filePath);
-      timestamps = { createdAt: current.birthtime.toISOString(), updatedAt: current.mtime.toISOString() };
-    } catch (error) {
-      // A delete may win after the transcript read; never resurrect its row.
-      if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) this.deferredFiles.delete(filePath);
-      else this.deferredFiles.add(filePath);
+    const timestamps = await readFileTimestamps(filePath);
+    if (!timestamps.createdAt) {
+      // Deleted or unreadable since it was read; the next scan tells which.
+      this.deferredFiles.add(filePath);
       return null;
     }
     // A concurrent edit can retire the original while filesystem reads await.
@@ -144,10 +140,15 @@ export class AntigravitySessionSynchronizer implements IProviderSessionSynchroni
     // message) gives way to agy's own title; one the user typed is kept.
     const derivedName = !storedName || storedName === UNTITLED_ANTIGRAVITY_SESSION || storedName === 'Untitled Session'
       || Boolean(parsed.firstPrompt?.startsWith(storedName));
-    const sessionName = derivedName ? parsed.title ?? parsed.sessionName : storedName;
     const sessionId = sessionsDb.createSession(
-      parsed.sessionId, PROVIDER, mapped?.provider === PROVIDER ? mapped.project_path ?? parsed.projectPath : parsed.projectPath,
-      sessionName, timestamps.createdAt, timestamps.updatedAt, filePath,
+      parsed.sessionId,
+      PROVIDER,
+      mapped?.provider === PROVIDER ? mapped.project_path ?? parsed.projectPath : parsed.projectPath,
+      // Without a name the row keeps its own, which the user may have chosen.
+      derivedName ? parsed.title ?? parsed.sessionName : undefined,
+      timestamps.createdAt,
+      timestamps.updatedAt,
+      filePath,
     );
     // App-created rows keep their stored name on upsert, so the title is set explicitly.
     if (derivedName && parsed.title && storedName !== parsed.title) sessionsDb.updateSessionCustomName(sessionId, parsed.title);
